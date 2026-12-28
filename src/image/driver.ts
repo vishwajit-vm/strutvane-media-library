@@ -155,24 +155,67 @@ export type ModuleLoader = (specifier: string) => Promise<unknown>
 const nativeImport: ModuleLoader = (specifier) => import(specifier)
 
 /**
+ * Why sharp didn't load: it isn't installed (`missing`), or it is installed but its native
+ * binary failed to load (`broken`: a wrong platform build, a missing libvips), which must never
+ * pass for "not installed" (RFC-0033 §6.1: a boot warning, never a silent fallback).
+ */
+export type DriverFailure = 'missing' | 'broken'
+
+/**
  * The driver for a setting: `sharp` (must load), `pure`, or `auto` (sharp when it loads, else
- * pure). The specifier is a variable so bundlers never try to include sharp.
+ * pure). The specifier is a variable so bundlers never try to include sharp. sharp's own cache is
+ * turned off (`sharp.cache(false)`): one 40 MP decode can hold hundreds of MB, and the package
+ * never converts the same file twice in a process.
  *
  * @throws Error when `sharp` is asked for and can't be loaded
  * @example
- * const driver = await loadDriver('auto')
+ * const driver = await loadDriver('auto', undefined, (why) => logger.warn(`sharp ${why}`))
  */
 export async function loadDriver(
   setting: 'auto' | 'sharp' | 'pure',
   load: ModuleLoader = nativeImport,
+  onFailure?: (failure: DriverFailure) => void,
 ): Promise<ImageDriver> {
   if (setting === 'pure') return pureDriver
   try {
     const loaded = (await load('sharp')) as { readonly default?: unknown }
-    if (typeof loaded.default !== 'function') throw new TypeError('sharp has no default export')
-    return sharpDriver(loaded.default as SharpFactory)
+    const factory = loaded.default
+    if (typeof factory !== 'function') throw new TypeError('sharp has no default export')
+    const cache: unknown = (factory as { readonly cache?: unknown }).cache
+    if (typeof cache === 'function') (cache as (enabled: boolean) => unknown)(false)
+    return sharpDriver(factory as SharpFactory)
   } catch (error) {
+    onFailure?.(isMissingModule(error) ? 'missing' : 'broken')
     if (setting === 'sharp') throw error
     return pureDriver
+  }
+}
+
+/** Node's "no such package" error for sharp itself (not for a dependency inside sharp). */
+function isMissingModule(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = (error as { readonly code?: unknown }).code
+  return (
+    (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') &&
+    /['"]sharp['"]/.test(error.message)
+  )
+}
+
+/**
+ * Runs one task at a time per process: a worker converts one media item at once, so two 40 MP
+ * decodes never share its memory (RFC-0033 §6.1), whatever the queue's concurrency.
+ *
+ * @example
+ * const lane = new OneAtATime()
+ * await lane.run(() => service.convert(uuid))
+ */
+export class OneAtATime {
+  #tail: Promise<unknown> = Promise.resolve()
+
+  /** Run `task` after every task queued before it has settled. */
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.#tail.then(task)
+    this.#tail = result.catch(() => undefined)
+    return result
   }
 }

@@ -41,9 +41,10 @@ export const DEFAULT_MAX_FRAMES = 300
 /** The most pixels all frames of an animation may hold together (frames × width × height). */
 export const ANIMATION_PIXEL_BUDGET = 1_000_000_000
 
-/** Signed link lifetimes: default, shortest and longest (seconds). */
+/** Signed link lifetimes: default, shortest, default longest and hard longest (seconds). */
 export const DEFAULT_URL_TTL = 300
 export const MIN_URL_TTL = 30
+export const DEFAULT_URL_TTL_MAX: number = 24 * 3600
 export const MAX_URL_TTL: number = 7 * 24 * 3600
 
 /** The responsive widths `responsive: true` makes. */
@@ -99,12 +100,19 @@ export interface CollectionSettings {
  * One owner table, resolved.
  *
  * @example
- * const products: MediaModelSettings = { table: 'products', model: 'Product', collections: {} }
+ * const products: MediaModelSettings = { table: 'products', model: 'Product', modelConfigured: false, plainRows: false, collections: {} }
  */
 export interface MediaModelSettings {
   readonly table: string
   /** The policy (model class) name for the table's records. */
   readonly model: string
+  /** `model` was set in `config/media.ts` (then it must match the class the app's catalog names). */
+  readonly modelConfigured: boolean
+  /**
+   * Load records as plain rows of the table when the framework has no model catalog and no class
+   * was registered: the class's global scopes and accessors then don't apply (an explicit opt-in).
+   */
+  readonly plainRows: boolean
   readonly collections: Readonly<Record<string, CollectionSettings>>
 }
 
@@ -139,6 +147,8 @@ export interface MediaSettings {
   readonly routes: boolean
   readonly maxFileSize: number
   readonly urlTtlSeconds: number
+  /** The longest link app code may ask for (`temporaryUrl({ expiresIn })`). */
+  readonly urlTtlMaxSeconds: number
   /** Where conversions are queued, or `false` to make them in the request. */
   readonly queue: { readonly connection?: string; readonly queue: string } | false
   readonly images: ImageSettings
@@ -152,12 +162,13 @@ const KNOWN_KEYS = [
   'routes',
   'maxFileSize',
   'urlTtlSeconds',
+  'urlTtlMaxSeconds',
   'queue',
   'images',
   'conversions',
   'models',
 ] as const
-const MODEL_KEYS = ['model', 'collections'] as const
+const MODEL_KEYS = ['model', 'plainRows', 'collections'] as const
 const COLLECTION_KEYS = [
   'accept',
   'maxSize',
@@ -185,6 +196,13 @@ export function resolveSettings(input: unknown): MediaSettings {
   known(raw, KNOWN_KEYS, '')
   const maxFileSize = bytes(raw['maxFileSize'], 'maxFileSize', DEFAULT_MAX_FILE_SIZE)
   const conversions = conversionsOf(raw['conversions'])
+  const urlTtlMaxSeconds = whole(
+    raw['urlTtlMaxSeconds'],
+    'urlTtlMaxSeconds',
+    MIN_URL_TTL,
+    MAX_URL_TTL,
+    DEFAULT_URL_TTL_MAX,
+  )
   return Object.freeze({
     disk: name(raw['disk'], 'disk', /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, 'a disk name', 'local'),
     path: path(raw['path']),
@@ -194,9 +212,10 @@ export function resolveSettings(input: unknown): MediaSettings {
       raw['urlTtlSeconds'],
       'urlTtlSeconds',
       MIN_URL_TTL,
-      MAX_URL_TTL,
-      DEFAULT_URL_TTL,
+      urlTtlMaxSeconds,
+      Math.min(DEFAULT_URL_TTL, urlTtlMaxSeconds),
     ),
+    urlTtlMaxSeconds,
     queue: queueOf(raw['queue']),
     images: imagesOf(raw['images']),
     conversions,
@@ -246,6 +265,8 @@ function modelsOf(
     out[table] = Object.freeze({
       table,
       model: typeof model === 'string' ? model : modelNameFor(table),
+      modelConfigured: typeof model === 'string',
+      plainRows: bool(value['plainRows'], `${where}.plainRows`, false),
       collections: Object.freeze(resolved),
     })
   }

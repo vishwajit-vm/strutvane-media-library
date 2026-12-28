@@ -50,9 +50,10 @@ import { afterEach } from 'vitest'
 import type { ImageDriver } from '../../src/image/driver.ts'
 import { MIGRATION_FILE_NAME, migrationSource } from '../../src/install/stubs.ts'
 import { media } from '../../src/media.ts'
+import type { ModelClassLike } from '../../src/orm.ts'
 import { MediaServiceProvider } from '../../src/provider.ts'
 import type { MediaService } from '../../src/service.ts'
-import { MediaImageDriverToken } from '../../src/tokens.ts'
+import { MediaImageDriverToken, MediaServiceToken } from '../../src/tokens.ts'
 
 /** A generated 32-byte key (never a fixed test value). */
 export const APP_KEY: string = `base64:${randomBytes(32).toString('base64')}`
@@ -158,6 +159,14 @@ export const Document: TestModel = untyped('documents')
 export const Country: TestModel = untyped('countries')
 export const MediaRow: TestModel = untyped('media')
 
+/** The app's `Product` class over `products`, as an app writes it (the name is the policy's). */
+export const ProductClass: ModelClassLike = (() => {
+  const Base = (Model as unknown as (table: string) => abstract new (...args: never[]) => object)(
+    'products',
+  )
+  return class Product extends Base {} as unknown as ModelClassLike
+})()
+
 function has(user: AuthUser | null, role: string): boolean {
   return user !== null && (user as Actor).roles.includes(role)
 }
@@ -254,8 +263,11 @@ export const DEFAULT_SETTINGS: Readonly<Record<string, unknown>> = Object.freeze
         anything: { accept: ['*/*'] },
       },
     },
-    documents: { collections: { files: { accept: ['application/pdf', 'image/*'] } } },
-    countries: { collections: { flags: {} } },
+    documents: {
+      plainRows: true,
+      collections: { files: { accept: ['application/pdf', 'image/*'] } },
+    },
+    countries: { plainRows: true, collections: { flags: {} } },
   },
 })
 
@@ -280,6 +292,10 @@ export interface MediaAppOptions {
   readonly driver?: ImageDriver
   /** Migrate the media table with or without a tenant column (default: like `tenancy`). */
   readonly mediaTenancy?: boolean
+  /** The class `media().register()` gets for products (default {@link ProductClass}; false: none). */
+  readonly register?: false | ModelClassLike
+  /** Bind extra container values before the app boots (providers register at boot). */
+  readonly bind?: (app: Application) => void
 }
 
 /** Swap the ORM's schema for one whose media table has no tenant column (the app tables keep theirs). */
@@ -377,6 +393,13 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
     Media: mediaPolicy,
   }
   class TestProvider extends ServiceProvider {
+    override register(app: Application): void {
+      // The app's job: name the class products are loaded with (framework 0.5.8, no catalog).
+      const models = settings?.['models']
+      if (options.register !== false && typeof models === 'object' && models !== null)
+        if (Object.hasOwn(models, 'products'))
+          app.make(MediaServiceToken).register(options.register ?? ProductClass)
+    }
     override boot(app: Application): void {
       // The auth package's job in a real app: the actor's tenant becomes the request's tenant.
       app.make(HooksToken).on(
@@ -420,6 +443,7 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
   app.container.value(ClockToken, clock)
   app.container.value(DatabaseConnectionToken, connection)
   if (options.driver !== undefined) app.container.value(MediaImageDriverToken, options.driver)
+  options.bind?.(app)
   await app.boot()
   cleanups.push(async () => {
     await app.shutdown()

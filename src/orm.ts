@@ -34,9 +34,21 @@ export interface RowQuery<TRow = MutableRow> {
 
 /** A column's facts from the app's schema snapshot. */
 export interface ColumnFacts {
+  readonly name: string
   readonly kind: string
   /** The table's tenant column (`t.tenant()`). */
   readonly tenant?: boolean
+}
+
+/** The connection members the package calls (the model's own connection). */
+export interface RowConnection {
+  /** Is the current async call chain inside a transaction on this connection? */
+  inTransaction(): boolean
+  /** Run `callback` after the current transaction commits; `onRollback` instead when it rolls back. */
+  afterCommit(
+    callback: () => void | Promise<void>,
+    options?: { readonly onRollback?: () => void | Promise<void> },
+  ): Promise<void>
 }
 
 /** The model-class members the package calls. */
@@ -45,13 +57,31 @@ export interface RowModel<TRow = MutableRow> {
   query(): RowQuery<TRow>
   forceCreate(input: Readonly<Record<string, unknown>>): Promise<TRow>
   transaction<T>(work: () => Promise<T>): Promise<T>
-  info(): { readonly columns: ReadonlyMap<string, ColumnFacts> }
+  connection(): RowConnection
+  info(): { readonly columns: ReadonlyMap<string, ColumnFacts>; readonly primaryKey: ColumnFacts }
 }
 
 /** A model class as an app registers it (`media().register(Product)`). */
 export interface ModelClassLike {
+  /** The class name (`Product`): the policy it is authorized with. */
+  readonly name: string
   readonly table: string
   readonly prototype: object
+}
+
+/**
+ * The primary key column of a model's table (`id` when the snapshot doesn't say).
+ *
+ * @example
+ * primaryKeyOf(rowModel('products')).name // 'id'
+ */
+export function primaryKeyOf(model: RowModel): { readonly name: string; readonly kind: string } {
+  try {
+    const key = model.info().primaryKey
+    return { name: key.name, kind: key.kind }
+  } catch {
+    return { name: 'id', kind: 'id' }
+  }
 }
 
 type UntypedModel = (table: string) => RowModel

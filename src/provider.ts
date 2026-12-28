@@ -20,11 +20,13 @@ import {
 import { ClockToken, LoggerToken } from '@strutvane/framework/core'
 import { defineJob, QueueManagerToken } from '@strutvane/framework/queue'
 import { cleanCommand } from './commands.ts'
+import { diskIsPrivate } from './disks.ts'
 import { MediaError } from './errors.ts'
 import { createHandlers, type MediaHandlers } from './http/handlers.ts'
-import { type ImageDriver, loadDriver } from './image/driver.ts'
+import { type DriverFailure, type ImageDriver, loadDriver, OneAtATime } from './image/driver.ts'
 import { MEDIA_TABLE } from './names.ts'
 import { hasTable, mediaIsTenantScoped } from './orm.ts'
+import { catalogOf, Owners } from './owners.ts'
 import { MediaService, unscopedMedia } from './service.ts'
 import { CONFIG_KEY, isPlainObject, type MediaSettings, resolveSettings } from './settings.ts'
 import { MediaImageDriverToken, MediaServiceToken } from './tokens.ts'
@@ -44,6 +46,8 @@ export const CONVERSION_JOB = 'media-library.conversions'
 export class MediaServiceProvider extends ServiceProvider {
   #settings: MediaSettings | undefined
   #driver: Promise<ImageDriver> | undefined
+  #driverFailure: DriverFailure | undefined
+  #owners: Owners | undefined
 
   /** The resolved settings (after `register`). */
   get settings(): MediaSettings | undefined {
@@ -61,22 +65,31 @@ export class MediaServiceProvider extends ServiceProvider {
     const driver = (): Promise<ImageDriver> => {
       this.#driver ??= app.container.has(MediaImageDriverToken)
         ? Promise.resolve(app.make(MediaImageDriverToken))
-        : loadDriver(settings.images.driver)
+        : loadDriver(settings.images.driver, undefined, (failure) => {
+            this.#driverFailure = failure
+          })
       return this.#driver
     }
+    const owners = new Owners({ settings, policies: () => app.make(PolicyRegistryToken), logger })
+    // The framework binds its model catalog before providers register (framework 0.6+).
+    owners.useCatalog(catalogOf(app))
+    this.#owners = owners
+    // One conversion at a time per process: two 40 MP decodes never share a worker's memory.
+    const lane = new OneAtATime()
     const job = defineJob<{ readonly uuid: string }>({
       name: CONVERSION_JOB,
       tries: 3,
       backoff: [10, 60],
       timeout: 300,
       async handle(data, ctx) {
-        await app.make(MediaServiceToken).convert(String(data.uuid), ctx.signal)
+        await lane.run(() => app.make(MediaServiceToken).convert(String(data.uuid), ctx.signal))
       },
     })
     const queue = settings.queue
     const service = new MediaService({
       settings,
       tenancy,
+      owners,
       storage: () => app.make(StorageManagerToken),
       driver,
       signer: () => app.make(UrlSignerToken),
@@ -142,10 +155,13 @@ export class MediaServiceProvider extends ServiceProvider {
       throw new MediaError('media_invalid_config', {
         message: `config/media.ts: disk must name a disk from config/filesystems.ts (one of: ${storage.names().join(', ')}).`,
       })
-    if (diskIsPublic(app, settings.disk))
+    const filesystems = app.configRepository.has('filesystems')
+      ? app.configRepository.get('filesystems')
+      : undefined
+    if (!diskIsPrivate(storage, settings.disk, { basePath: app.basePath, filesystems }))
       throw new MediaError('media_invalid_config', {
         message:
-          'config/media.ts: disk must be a private disk; media is served only after a policy check or through a signed link.',
+          'config/media.ts: disk must be a private disk declared in config/filesystems.ts (no url, not public, not served under public/ or a storage:link folder); media is served only after a policy check or through a signed link.',
       })
     if (Object.keys(settings.models).length === 0)
       logger.warn('media: no table takes media', {
@@ -173,9 +189,15 @@ export class MediaServiceProvider extends ServiceProvider {
       settings.images.driver !== 'pure' &&
       !app.container.has(MediaImageDriverToken)
     ) {
-      this.#driver ??= loadDriver(settings.images.driver)
+      this.#driver ??= loadDriver(settings.images.driver, undefined, (failure) => {
+        this.#driverFailure = failure
+      })
       const driver = await this.#driver
-      if (!driver.resizes)
+      if (this.#driverFailure === 'broken')
+        logger.warn('media: sharp is installed but failed to load; conversions will be skipped', {
+          hint: 'Reinstall sharp for this platform (npm install sharp), or set images.driver to pure.',
+        })
+      else if (!driver.resizes)
         logger.warn(
           'media: sharp is not installed; conversions will be skipped and originals served',
           {
@@ -183,6 +205,8 @@ export class MediaServiceProvider extends ServiceProvider {
           },
         )
     }
+    // Last: every provider listed before this one has registered its classes by now.
+    this.#owners?.freeze()
   }
 }
 
@@ -192,13 +216,4 @@ function tenancyOn(app: Application): boolean {
   const repository = app.configRepository
   const tenancy: unknown = repository.has('tenancy') ? repository.get('tenancy') : undefined
   return isPlainObject(tenancy) && tenancy['enabled'] === true
-}
-
-/** Does `config/filesystems.ts` mark the disk public? (RFC-0033 §11, gap 4: no `isPrivate()` yet.) */
-function diskIsPublic(app: Application, disk: string): boolean {
-  const repository = app.configRepository
-  const config: unknown = repository.has('filesystems') ? repository.get('filesystems') : undefined
-  if (!isPlainObject(config) || !isPlainObject(config['disks'])) return false
-  const entry = config['disks'][disk]
-  return isPlainObject(entry) && entry['visibility'] === 'public'
 }

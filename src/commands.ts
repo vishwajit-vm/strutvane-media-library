@@ -40,10 +40,16 @@ export function cleanCommand(options: CleanCommandOptions): AnyCommand {
         type: 'string',
         description: 'Minutes an upload may stay unfinished (default 60)',
       },
+      files: {
+        type: 'boolean',
+        description:
+          'Also remove item folders on the disk that no row knows (older than --older-than)',
+      },
     },
     examples: [
       'node strut media:clean --dry-run',
       'node strut media:clean --tenant=0193… --older-than=120',
+      'node strut media:clean --files',
     ],
     async run(ctx) {
       const tenant = ctx.flags.tenant
@@ -58,7 +64,9 @@ export function cleanCommand(options: CleanCommandOptions): AnyCommand {
         throw usage('--older-than must be a whole number of minutes')
       const olderThanMinutes = raw === undefined ? 60 : Number(raw)
       const dryRun = ctx.flags['dry-run'] === true
-      const work = (): Promise<CleanReport> => options.service().clean({ olderThanMinutes, dryRun })
+      const files = ctx.flags.files === true
+      const work = (): Promise<CleanReport> =>
+        options.service().clean({ olderThanMinutes, dryRun, files })
       const report = await options.run(() =>
         typeof tenant === 'string' ? runWithTenant(tenant, work) : work(),
       )
@@ -66,6 +74,7 @@ export function cleanCommand(options: CleanCommandOptions): AnyCommand {
       ctx.out.success(
         `${verb} ${report.pending} unfinished upload(s), ${report.deleting} pending deletion(s) and ${report.orphans} orphaned item(s).`,
       )
+      if (files) ctx.out.info(`${verb} ${report.files} untracked item folder(s) on the disk.`)
       if (report.failed > 0)
         ctx.out.info(`${report.failed} item(s) could not be removed this time; run it again later.`)
       return { data: { ...report, dryRun } }

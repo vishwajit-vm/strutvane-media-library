@@ -21,29 +21,32 @@ import {
   sanitizeFileName,
   type UrlSigner,
 } from '@strutvane/framework'
-import type { Logger, StorageDisk } from '@strutvane/framework/contracts'
+import type { Logger, StorageDisk, ValidationIssue } from '@strutvane/framework/contracts'
 import { currentTenant } from '@strutvane/framework/database'
 import { describe, invalid, issue, isTenantRequired, MediaError } from './errors.ts'
 import type { ImageDriver } from './image/driver.ts'
 import { formatOf } from './image/probe.ts'
-import { extensionFor, inspectFile } from './inspect.ts'
-import { MEDIA_UUID, ORIGINAL, RECORD_KEY, RESPONSIVE_PREFIX } from './names.ts'
+import { checkType, extensionFor, type InspectedFile, inspectFile, SNIFF_BYTES } from './inspect.ts'
+import { canonicalKey, keyOf, typedKey } from './keys.ts'
+import { MEDIA_UUID, ORIGINAL, RESPONSIVE_PREFIX } from './names.ts'
 import {
   type ModelClassLike,
   type MutableRow,
   mediaIsTenantScoped,
   mediaModel,
-  type RowModel,
+  primaryKeyOf,
   rowModel,
 } from './orm.ts'
+import type { OwnerSource, Owners } from './owners.ts'
 import { checkProperties, type Properties } from './properties.ts'
-import type {
-  CollectionSettings,
-  ConversionSpec,
-  MediaModelSettings,
-  MediaSettings,
+import {
+  type CollectionSettings,
+  type ConversionSpec,
+  type MediaModelSettings,
+  type MediaSettings,
+  MIN_URL_TTL,
 } from './settings.ts'
-import { readCapped, TooLarge } from './streams.ts'
+import { meter, readCapped, splitHead, TooLarge } from './streams.ts'
 import { hasHiddenCharacters } from './text.ts'
 import {
   type ConversionRecord,
@@ -73,6 +76,13 @@ const SAFE_LEAF = /^[a-z][a-z0-9_-]{0,63}\.[a-z0-9]{1,8}$/
 /** Pages of a folder listing read when deleting an item (100 names each). */
 const MAX_LIST_PAGES = 10
 
+/** The most pages (of {@link WALK_PAGE} keys) one `media:clean --files` run walks. */
+const MAX_WALK_PAGES = 200
+const WALK_PAGE = 500
+
+/** A key under `media/` as the disk lists it: the item's uuid and the file's name. */
+const MEDIA_FILE = /(?:^|\/)media\/([0-9a-f-]{36})\/([^/]+)$/
+
 /** The share of a conversion job's 300 s timeout spent before the rest is marked failed. */
 export const CONVERSION_BUDGET_MS = 240_000
 
@@ -98,16 +108,44 @@ export interface MediaOwner {
 }
 
 /**
- * A file to add.
+ * A file to add: its bytes, or a stream of them. A stream that isn't a raster image is written
+ * to the disk as it is read (never held in memory); raster images are read whole, because they
+ * are probed and stripped before storage.
  *
  * @example
  * const file: MediaFile = { bytes, name: 'photo.jpg' }
+ * const large: MediaFile = { stream: upload.stream(), name: 'manual.pdf' }
  */
-export interface MediaFile {
-  readonly bytes: Uint8Array
-  /** The client's file name: shown and offered on download, never used in a storage key. */
-  readonly name?: string
-}
+export type MediaFile =
+  | {
+      readonly bytes: Uint8Array
+      /** The client's file name: shown and offered on download, never used in a storage key. */
+      readonly name?: string
+    }
+  | {
+      readonly stream: ReadableStream<Uint8Array>
+      readonly name?: string
+    }
+
+/**
+ * A listed table's record, loaded the app's way, with its source (class and policy).
+ *
+ * @example
+ * const owned = await media().resolve('products', '42')
+ * if (owned.status === 'found') await owned.source.may('view', user, owned.row)
+ */
+export type Resolved =
+  /** The table is refused: no model catalog entry, or no class and no `plainRows`. */
+  | { readonly status: 'refused' }
+  /** No such record in the current tenant (missing, trashed, scoped out, or not a key). */
+  | { readonly status: 'missing' }
+  | {
+      readonly status: 'found'
+      readonly row: MutableRow
+      /** The record's primary key in canonical text form (what `model_id` stores). */
+      readonly key: string
+      readonly source: OwnerSource
+    }
 
 /**
  * Options for {@link MediaService.add}.
@@ -160,12 +198,14 @@ export interface MediaLink {
  * What `clean` did (or would do, with `dryRun`).
  *
  * @example
- * const report: CleanReport = { pending: 1, deleting: 0, orphans: 2, failed: 0 }
+ * const report: CleanReport = { pending: 1, deleting: 0, orphans: 2, files: 0, failed: 0 }
  */
 export interface CleanReport {
   readonly pending: number
   readonly deleting: number
   readonly orphans: number
+  /** Item folders on the disk with no row at all (only counted with `files: true`). */
+  readonly files: number
   /** Rows whose files couldn't be removed this time (kept `deleting` for the next run). */
   readonly failed: number
 }
@@ -185,6 +225,8 @@ export interface MediaPage {
 export interface MediaServiceDeps {
   readonly settings: MediaSettings
   readonly tenancy: boolean
+  /** Where each table's records come from, and which policy guards them. */
+  readonly owners: Owners
   readonly storage: () => StorageManager
   readonly driver: () => Promise<ImageDriver>
   readonly signer: () => UrlSigner
@@ -203,7 +245,6 @@ export interface MediaServiceDeps {
 export class MediaService {
   readonly settings: MediaSettings
   readonly #deps: MediaServiceDeps
-  readonly #models = new Map<string, RowModel>()
 
   constructor(deps: MediaServiceDeps) {
     this.settings = deps.settings
@@ -212,20 +253,17 @@ export class MediaService {
 
   /**
    * Use the app's own model class for a table (its global scopes, soft deletes and connection
-   * then apply when the package looks records up).
+   * then apply when the package looks records up, and the policy of its name guards them). For
+   * framework 0.5.8, which has no model catalog; **deprecated**: it goes once the catalog ships.
+   * Call it in a provider's `register()` or `boot()` before the media provider boots.
    *
-   * @throws MediaError `media_invalid_collection` for a table not listed in `config/media.ts`
+   * @throws MediaError `media_invalid_collection` (an unlisted table), `media_invalid_config`
+   *   (after boot, or a class name other than `models.<table>.model`)
    * @example
    * media().register(Product)
    */
   register(model: ModelClassLike): void {
-    const candidate: unknown = model
-    if (typeof candidate !== 'function' || typeof model.table !== 'string')
-      throw new MediaError('media_invalid_collection', {
-        message: 'register() needs a model class.',
-      })
-    this.owner(model.table)
-    this.#models.set(model.table, model as unknown as RowModel)
+    this.#deps.owners.register(model)
   }
 
   /**
@@ -264,23 +302,43 @@ export class MediaService {
   }
 
   /**
-   * The owner record by key, in the current tenant (`undefined` when missing, trashed, another
-   * tenant's, or the key isn't one).
+   * Load a listed table's record the app's way (the model catalog's class, a registered class,
+   * or a plain row by opt-in), in the current tenant.
+   *
+   * @throws MediaError `media_invalid_collection` (an unlisted table), `media_unavailable`
+   * @example
+   * const owned = await media().resolve('products', '42')
+   */
+  async resolve(table: string, key: string | number): Promise<Resolved> {
+    this.owner(table)
+    const source = await this.#guard(() => this.#deps.owners.source(table))
+    if (source === undefined) return { status: 'refused' }
+    const value = keyOf(key)
+    if (value === undefined) return { status: 'missing' }
+    let row: MutableRow | undefined
+    try {
+      row = await source.model.query().find(value)
+    } catch (error) {
+      // A key the engine can't compare with the table's key type (a UUID for an integer id).
+      if (error instanceof Error && error.name === 'CastError') return { status: 'missing' }
+      throw this.#failure(error)
+    }
+    if (row === undefined) return { status: 'missing' }
+    const canonical = canonicalKey(row[primaryKeyOf(source.model).name])
+    if (canonical === undefined) return { status: 'missing' }
+    return { status: 'found', row, key: canonical, source }
+  }
+
+  /**
+   * The owner record by key, in the current tenant (`undefined` when missing, trashed, scoped
+   * out, another tenant's, the key isn't one, or the table is refused).
    *
    * @example
    * await media().record('products', '42')
    */
   async record(table: string, key: string | number): Promise<MutableRow | undefined> {
-    this.owner(table)
-    const value = keyOf(key)
-    if (value === undefined) return undefined
-    try {
-      return await this.#owner(table).query().find(value)
-    } catch (error) {
-      // A key the engine can't compare with the table's key type (a UUID for an integer id).
-      if (error instanceof Error && error.name === 'CastError') return undefined
-      throw this.#failure(error)
-    }
+    const owned = await this.resolve(table, key)
+    return owned.status === 'found' ? owned.row : undefined
   }
 
   /**
@@ -299,7 +357,7 @@ export class MediaService {
     options: AddOptions = {},
   ): Promise<MediaItem> {
     const collection = this.collection(owner.table, collectionName)
-    const issues = []
+    const issues: ValidationIssue[] = []
     const name = options.name === undefined ? undefined : checkName(options.name, 'name')
     if (name !== undefined && !name.ok) issues.push(name.issue)
     let properties: Properties = {}
@@ -308,72 +366,81 @@ export class MediaService {
       if (checked.ok) properties = checked.value
       else issues.push(...checked.issues)
     }
-    const inspected = inspectFile(file.bytes, collection, this.settings.images)
-    if (!inspected.ok) issues.push(...inspected.issues)
-    if (issues.length > 0 || !inspected.ok) throw invalid(issues)
-    const disk = this.#disk()
-    const record = await this.record(owner.table, owner.id)
-    if (record === undefined) throw new MediaError('media_not_found')
-    const recordKey = String(record['id'])
-    const media = mediaModel()
-    if (!collection.single && collection.maxFiles !== null) {
-      const count = await this.#guard(() =>
+    const prepared = await this.#prepare(file, collection)
+    if (!prepared.ok) issues.push(...prepared.issues)
+    if (issues.length > 0 || !prepared.ok) {
+      if (prepared.ok) await discard(prepared.file)
+      throw invalid(issues)
+    }
+    const incoming = prepared.file
+    let row: MutableRow
+    let uuid: string
+    let disk: StorageDisk
+    let recordKey: string
+    try {
+      disk = this.#disk()
+      const owned = await this.resolve(owner.table, owner.id)
+      if (owned.status === 'refused')
+        throw new MediaError('media_invalid_collection', {
+          message: 'This table has no model to load its records with (see the boot warning).',
+        })
+      if (owned.status === 'missing') throw new MediaError('media_not_found')
+      recordKey = owned.key
+      const media = mediaModel()
+      if (!collection.single && collection.maxFiles !== null) {
+        const count = await this.#guard(() =>
+          media
+            .query()
+            .where('model_type', owner.table)
+            .where('model_id', recordKey)
+            .where('collection', collection.name)
+            .where('status', 'ready')
+            .count(),
+        )
+        if (count >= collection.maxFiles)
+          throw invalid([issue(['file'], 'too_many_files', { max: collection.maxFiles }, 'file')])
+      }
+      const last = await this.#guard(() =>
         media
           .query()
           .where('model_type', owner.table)
           .where('model_id', recordKey)
           .where('collection', collection.name)
-          .where('status', 'ready')
-          .count(),
+          .orderBy('order_column', 'desc')
+          .first(),
       )
-      if (count >= collection.maxFiles)
-        throw invalid([issue(['file'], 'too_many_files', { max: collection.maxFiles }, 'file')])
-    }
-    const last = await this.#guard(() =>
-      media
-        .query()
-        .where('model_type', owner.table)
-        .where('model_id', recordKey)
-        .where('collection', collection.name)
-        .orderBy('order_column', 'desc')
-        .first(),
-    )
-    const uuid = randomUUID()
-    const fileName = sanitizeFileName(file.name)
-    const stored = inspected.file
-    const planned = this.#planned(collection, stored.mime, stored.width)
-    const row = await this.#guard(() =>
-      media.forceCreate({
+      uuid = randomUUID()
+      const fileName = sanitizeFileName(file.name)
+      const buffered = incoming.kind === 'buffer' ? incoming.file : undefined
+      row = await this.#insertPending(disk, uuid, {
         uuid,
         model_type: owner.table,
         model_id: recordKey,
         collection: collection.name,
         name: name?.ok === true ? name.value : baseName(fileName),
         file_name: fileName,
-        mime_type: stored.mime,
+        mime_type: incoming.mime,
         disk: this.settings.disk,
-        storage_key: keyFor(uuid, ORIGINAL, stored.extension),
-        size: stored.bytes.length,
-        sha256: createHash('sha256').update(stored.bytes).digest('hex'),
-        width: stored.width,
-        height: stored.height,
+        storage_key: keyFor(uuid, ORIGINAL, incoming.extension),
+        // A streamed file's size and hash are known once it is written (set with `ready`).
+        size: buffered?.bytes.length ?? 0,
+        sha256:
+          buffered === undefined ? '' : createHash('sha256').update(buffered.bytes).digest('hex'),
+        width: buffered?.width ?? null,
+        height: buffered?.height ?? null,
         custom_properties: JSON.stringify(properties),
-        conversions: JSON.stringify(planned),
+        conversions: JSON.stringify(
+          buffered === undefined ? {} : this.#planned(collection, buffered.mime, buffered.width),
+        ),
         order_column: last === undefined ? 1 : Number(last['order_column']) + 1,
         status: 'pending',
-      }),
-    )
-    try {
-      await disk.put(keyFor(uuid, ORIGINAL, stored.extension), stored.bytes, {
-        contentType: stored.mime,
-        visibility: 'private',
       })
     } catch (error) {
-      this.#log().warn('media: storing a file failed', describe(error))
-      // The row stays pending; media:clean removes it (and any partial file).
-      throw new MediaError('media_unavailable')
+      await discard(incoming)
+      throw error
     }
-    await this.#guard(() => set(row, { status: 'ready' }))
+    const written = await this.#write(disk, row, uuid, incoming, collection.maxSize)
+    await this.#guard(() => set(row, { status: 'ready', ...written }))
     if (collection.single) {
       const superseded = await this.#replaceOthers(
         owner.table,
@@ -389,10 +456,124 @@ export class MediaService {
         return itemOf(row)
       }
     }
-    if (Object.keys(planned).length > 0) await this.#queue(uuid)
+    if (Object.keys(readConversions(row['conversions'])).length > 0) await this.#queue(uuid)
     // Re-read: conversions made in the request (or by a sync queue) show in the answer.
     const fresh = await this.#row(uuid).catch(() => undefined)
     return itemOf(fresh ?? row)
+  }
+
+  /**
+   * Run the file checks: a buffer is checked whole; a stream is sniffed from its first bytes,
+   * then read whole only when it is a raster image (probed and stripped), else kept as a stream.
+   */
+  async #prepare(
+    file: MediaFile,
+    collection: CollectionSettings,
+  ): Promise<
+    | { readonly ok: true; readonly file: Incoming }
+    | { readonly ok: false; readonly issues: readonly ValidationIssue[] }
+  > {
+    const images = this.settings.images
+    const buffered = (bytes: Uint8Array) => {
+      const inspected = inspectFile(bytes, collection, images)
+      return inspected.ok
+        ? {
+            ok: true as const,
+            file: {
+              kind: 'buffer' as const,
+              mime: inspected.file.mime,
+              extension: inspected.file.extension,
+              file: inspected.file,
+            },
+          }
+        : inspected
+    }
+    if ('bytes' in file) return buffered(file.bytes)
+    const { head, body } = await splitHead(file.stream, SNIFF_BYTES)
+    const type = checkType(head, collection, images)
+    if (!type.ok || type.format === undefined) {
+      if (type.ok)
+        return {
+          ok: true,
+          file: { kind: 'stream', mime: type.mime, extension: extensionFor(type.mime), body },
+        }
+      await body.cancel().catch(() => undefined)
+      return type
+    }
+    try {
+      return buffered(await readCapped(body, collection.maxSize))
+    } catch (error) {
+      if (error instanceof TooLarge)
+        return {
+          ok: false,
+          issues: [issue(['file'], 'file_too_large', { max: collection.maxSize }, 'file')],
+        }
+      throw error
+    }
+  }
+
+  /**
+   * Write the pending row in its own short transaction, so it is committed before any byte is
+   * written and a crash leaves a row that knows the file (RFC-0033 §9). Inside the caller's
+   * transaction framework 0.5.8 can't open a separate one (RFC-0033 §11): the row then joins it,
+   * and if that transaction rolls back, the files written for the row are deleted with it.
+   */
+  async #insertPending(
+    disk: StorageDisk,
+    uuid: string,
+    values: Readonly<Record<string, unknown>>,
+  ): Promise<MutableRow> {
+    const media = mediaModel()
+    const connection = media.connection()
+    if (!connection.inTransaction())
+      return this.#guard(() => media.transaction(() => media.forceCreate(values)))
+    const row = await this.#guard(() => media.forceCreate(values))
+    await connection.afterCommit(() => undefined, {
+      onRollback: async () => {
+        for (const key of await this.#folderKeys(disk, uuid))
+          await disk.delete(key).catch(() => undefined)
+      },
+    })
+    return row
+  }
+
+  /**
+   * Store the original: a buffer as is, a stream counted and hashed as it is written. A stream
+   * over the limit is removed with its row (`file_too_large`); a disk failure leaves the row
+   * pending for `media:clean` (`media_unavailable`).
+   */
+  async #write(
+    disk: StorageDisk,
+    row: MutableRow,
+    uuid: string,
+    incoming: Incoming,
+    max: number,
+  ): Promise<{ readonly size?: number; readonly sha256?: string }> {
+    const key = keyFor(uuid, ORIGINAL, incoming.extension)
+    const options = { contentType: incoming.mime, visibility: 'private' as const }
+    if (incoming.kind === 'buffer') {
+      try {
+        await disk.put(key, incoming.file.bytes, options)
+        return {}
+      } catch (error) {
+        return this.#writeFailed(error)
+      }
+    }
+    const metered = meter(incoming.body, max)
+    try {
+      await disk.put(key, metered.stream, options)
+      return metered.result()
+    } catch (error) {
+      if (!isTooLarge(error)) return this.#writeFailed(error)
+      await this.#remove(row).catch(() => undefined)
+      throw invalid([issue(['file'], 'file_too_large', { max }, 'file')])
+    }
+  }
+
+  #writeFailed(error: unknown): never {
+    this.#log().warn('media: storing a file failed', describe(error))
+    // The row stays pending; media:clean removes it (and any partial file).
+    throw new MediaError('media_unavailable')
   }
 
   /**
@@ -558,7 +739,7 @@ export class MediaService {
    * expires: for `<img src>`, e-mails and downloads. The tenant is part of the signed URL.
    *
    * @throws MediaError `media_not_found` (the conversion isn't `done`), `media_validation_failed`
-   *   (an expiry outside 30 s – 7 days)
+   *   (an expiry outside 30 s – `urlTtlMaxSeconds`, 24 h by default)
    * @example
    * const { url } = await media().temporaryUrl(photo, { conversion: 'thumb' })
    */
@@ -569,7 +750,7 @@ export class MediaService {
     const variant = options.conversion ?? ORIGINAL
     if (this.#variant(item, variant) === undefined) throw new MediaError('media_not_found')
     const ttl = options.expiresIn ?? this.settings.urlTtlSeconds
-    if (!Number.isInteger(ttl) || ttl < 30 || ttl > 7 * 24 * 3600)
+    if (!Number.isInteger(ttl) || ttl < MIN_URL_TTL || ttl > this.settings.urlTtlMaxSeconds)
       throw invalid([issue(['expiresIn'], 'invalid_type', {}, 'expiresIn')])
     const tenant = this.#tenant()
     const expiresAt = this.#deps.now() + ttl * 1000
@@ -738,6 +919,8 @@ export class MediaService {
   async clean(options: {
     readonly olderThanMinutes: number
     readonly dryRun: boolean
+    /** Also walk `media/` on the disk for item folders with no row (`media:clean --files`). */
+    readonly files?: boolean
   }): Promise<CleanReport> {
     // Fail closed: an unscoped media table in a tenancy app would make every other tenant's
     // media look orphaned from inside one tenant.
@@ -785,6 +968,7 @@ export class MediaService {
       // current user's rows) must never make a live record look gone and its media deleted.
       const owners = rowModel(table)
       const trashed = owners.info().columns.has('deleted_at')
+      const primary = primaryKeyOf(owners)
       let after = 0
       for (;;) {
         const rows = await this.#guard(() =>
@@ -799,23 +983,97 @@ export class MediaService {
         )
         if (rows.length === 0) break
         after = Number(rows.at(-1)?.['id'] ?? after)
-        const keys = [
-          ...new Set(
-            rows.map((row) => keyOf(String(row['model_id']))).filter((key) => key !== undefined),
-          ),
-        ]
+        // Keys typed like the owner's primary key, so its index is used. A stored id that can't
+        // be such a key is left alone: only a record proven gone makes media an orphan.
+        const typed = new Map<string, number | string>()
+        for (const row of rows) {
+          const key = typedKey(String(row['model_id']), primary.kind)
+          if (key !== undefined) typed.set(String(row['model_id']), key)
+        }
         const query = trashed ? owners.query().withTrashed() : owners.query()
-        const found = await this.#guard(() => query.whereIn('id', keys).get())
-        const alive = new Set(found.map((record) => String(record['id']).toLowerCase()))
-        for (const row of rows)
-          if (!alive.has(String(row['model_id']).toLowerCase())) {
-            orphans++
-            await sweep(row)
-          }
+        const found =
+          typed.size === 0
+            ? []
+            : await this.#guard(() =>
+                query.whereIn(primary.name, [...new Set(typed.values())]).get(),
+              )
+        const alive = new Set(found.map((record) => canonicalKey(record[primary.name])))
+        for (const row of rows) {
+          const stored = String(row['model_id'])
+          if (!typed.has(stored) || alive.has(canonicalKey(stored))) continue
+          orphans++
+          await sweep(row)
+        }
         if (rows.length < CLEAN_BATCH) break
       }
     }
-    return { pending, deleting, orphans, failed }
+    const files = options.files === true ? await this.#sweepFiles(cutoff, options.dryRun) : 0
+    return { pending, deleting, orphans, files, failed }
+  }
+
+  /**
+   * Remove item folders that no row knows (any status), in the current tenant's part of the
+   * disk: what a crash between a caller's transaction and its commit can leave behind. Only
+   * files older than the cutoff go, so an upload whose row isn't committed yet is never touched.
+   * Keys are rebuilt as `media/<uuid>/<name>` from what the disk lists; nothing else is deleted.
+   */
+  async #sweepFiles(cutoff: number, dryRun: boolean): Promise<number> {
+    const disk = this.#disk()
+    let removed = 0
+    let cursor: string | undefined
+    for (let page = 0; ; page++) {
+      if (page === MAX_WALK_PAGES) {
+        this.#log().warn('media: the file sweep stopped at its page limit', {
+          hint: 'Run node strut media:clean --files again to continue.',
+        })
+        break
+      }
+      let listed: Awaited<ReturnType<StorageDisk['list']>>
+      try {
+        listed = await disk.list('media/', {
+          limit: WALK_PAGE,
+          ...(cursor === undefined ? {} : { cursor }),
+        })
+      } catch (error) {
+        // A disk that can't list (a file under media/ it refuses to name) stops the sweep only.
+        this.#log().warn('media: listing the disk for the file sweep failed', describe(error))
+        break
+      }
+      const folders = new Map<string, { keys: string[]; old: boolean }>()
+      for (const file of listed.items) {
+        const match = MEDIA_FILE.exec(file.key)
+        const uuid = match?.[1]
+        const leaf = match?.[2]
+        if (uuid === undefined || leaf === undefined || !MEDIA_UUID.test(uuid)) continue
+        if (!SAFE_LEAF.test(leaf)) continue
+        const folder = folders.get(uuid) ?? { keys: [], old: true }
+        const written = Date.parse(file.createdAt)
+        folder.old &&= Number.isFinite(written) && written <= cutoff
+        folder.keys.push(`media/${uuid}/${leaf}`)
+        folders.set(uuid, folder)
+      }
+      if (folders.size > 0) {
+        const known = await this.#guard(() =>
+          mediaModel()
+            .query()
+            .whereIn('uuid', [...folders.keys()])
+            .get(),
+        )
+        const tracked = new Set(known.map((row) => String(row['uuid'])))
+        for (const [uuid, folder] of folders) {
+          if (tracked.has(uuid) || !folder.old) continue
+          removed++
+          if (dryRun) continue
+          for (const key of folder.keys)
+            await disk.delete(key).catch((error: unknown) => {
+              this.#log().warn('media: removing an untracked file failed', describe(error))
+            })
+        }
+      }
+      cursor = listed.nextCursor
+      if (cursor === undefined) break
+    }
+    return removed
   }
 
   /** The conversions to plan for a new file: none for anything but a raster image. */
@@ -910,7 +1168,18 @@ export class MediaService {
     ])
     for (const name of names)
       for (const extension of OUTPUT_EXTENSIONS) keys.add(keyFor(uuid, name, extension))
+    for (const key of await this.#folderKeys(disk, uuid)) keys.add(key)
+    return [...keys]
+  }
+
+  /**
+   * Whatever the disk lists under an item's own folder, each name rebuilt under
+   * `media/<uuid>/` (never used as given). Nothing for a uuid that isn't one.
+   */
+  async #folderKeys(disk: StorageDisk, uuid: string): Promise<string[]> {
+    if (!MEDIA_UUID.test(uuid)) return []
     const prefix = `media/${uuid}/`
+    const keys: string[] = []
     let cursor: string | undefined
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const listed = await disk.list(prefix, {
@@ -919,12 +1188,12 @@ export class MediaService {
       })
       for (const file of listed.items) {
         const leaf = file.key.slice(file.key.lastIndexOf('/') + 1)
-        if (SAFE_LEAF.test(leaf)) keys.add(`${prefix}${leaf}`)
+        if (SAFE_LEAF.test(leaf)) keys.push(`${prefix}${leaf}`)
       }
       cursor = listed.nextCursor
       if (cursor === undefined) break
     }
-    return [...keys]
+    return keys
   }
 
   /**
@@ -978,15 +1247,6 @@ export class MediaService {
     if (!MEDIA_UUID.test(uuid)) return undefined
     const row = await this.#guard(() => mediaModel().query().where('uuid', uuid).first())
     return row !== undefined && row['status'] === 'ready' ? row : undefined
-  }
-
-  #owner(table: string): RowModel {
-    let model = this.#models.get(table)
-    if (model === undefined) {
-      model = rowModel(table)
-      this.#models.set(table, model)
-    }
-    return model
   }
 
   #tenant(): string | undefined {
@@ -1054,12 +1314,37 @@ function set(row: MutableRow, values: Readonly<Record<string, unknown>>): Promis
   return row.save()
 }
 
-/** A record key from a URL or app code: an integer id or a UUID, else `undefined`. */
-export function keyOf(key: string | number): number | string | undefined {
-  if (typeof key === 'number') return Number.isSafeInteger(key) && key > 0 ? key : undefined
-  if (!RECORD_KEY.test(key)) return undefined
-  return /^[0-9]+$/.test(key) ? Number(key) : key.toLowerCase()
+/** A checked file on its way to the disk: bytes in memory, or a stream written as it is read. */
+type Incoming =
+  | {
+      readonly kind: 'buffer'
+      readonly mime: string
+      readonly extension: string
+      readonly file: InspectedFile
+    }
+  | {
+      readonly kind: 'stream'
+      readonly mime: string
+      readonly extension: string
+      readonly body: ReadableStream<Uint8Array>
+    }
+
+/** Let go of a stream that won't be written (a refused upload): the source stops reading. */
+async function discard(incoming: Incoming): Promise<void> {
+  if (incoming.kind === 'stream') await incoming.body.cancel().catch(() => undefined)
 }
+
+/** Did a write fail because the stream went over its limit (however the disk wrapped it)? */
+function isTooLarge(error: unknown): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof TooLarge) return true
+    current = current.cause
+  }
+  return false
+}
+
+export { keyOf } from './keys.ts'
 
 /** A display name: trimmed, NFC, at most 255 characters, no hidden characters. */
 function checkName(

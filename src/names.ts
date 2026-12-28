@@ -30,9 +30,12 @@ export const ORIGINAL = 'original'
 /** A model class name: PascalCase, the shape the framework's policy discovery accepts. */
 export const MODEL_NAME: RegExp = /^[A-Z][A-Za-z0-9]{0,99}$/
 
-/** A record key in a URL: an integer id or a UUID. */
+/**
+ * A record key in a URL or app code: an integer id (leading zeros allowed: `01` and `1` are the
+ * same record, see `keys.ts`) or a UUID in either case.
+ */
 export const RECORD_KEY: RegExp =
-  /^(?:[1-9][0-9]{0,14}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+  /^(?:[0-9]{1,20}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
 
 /** A media id (the public uuid, always lowercase v4). */
 export const MEDIA_UUID: RegExp =

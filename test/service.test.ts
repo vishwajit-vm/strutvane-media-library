@@ -14,7 +14,6 @@ import { MediaError } from '../src/errors.ts'
 import { type ImageDriver, pureDriver } from '../src/image/driver.ts'
 import type { ModelClassLike } from '../src/orm.ts'
 import { CONVERSION_BUDGET_MS, type MediaService } from '../src/service.ts'
-import { MediaServiceToken } from '../src/tokens.ts'
 import {
   DEFAULT_SETTINGS,
   Document,
@@ -372,16 +371,17 @@ describe('delete, clear and clean', () => {
     await fx.raw(sql`UPDATE media SET status = 'deleting' WHERE uuid = ${going.id}`)
     await fx.raw(sql`DELETE FROM documents WHERE id = ${doc}`)
     const fresh = await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: false }))
-    expect(fresh).toEqual({ pending: 0, deleting: 1, orphans: 1, failed: 0 })
+    expect(fresh).toEqual({ pending: 0, deleting: 1, orphans: 1, files: 0, failed: 0 })
     fx.clock.advance(61 * 60_000)
     expect(await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: true }))).toEqual({
       pending: 1,
       deleting: 0,
       orphans: 0,
+      files: 0,
       failed: 0,
     })
     expect(await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: false }))).toEqual(
-      { pending: 1, deleting: 0, orphans: 0, failed: 0 },
+      { pending: 1, deleting: 0, orphans: 0, files: 0, failed: 0 },
     )
     expect(files(fx).every((file) => file.startsWith(keep.id))).toBe(true)
     expect(orphan.id).not.toBe(keep.id)
@@ -609,21 +609,24 @@ describe('security review regressions', () => {
   })
 
   it('the orphan sweep ignores the app’s global scopes: a hidden record keeps its media', async () => {
-    const fx = await mediaApp()
+    type Where = { where(column: string, operator: string, value: unknown): unknown }
+    const Base = (Model as unknown as (table: string) => abstract new (...args: never[]) => object)(
+      'products',
+    )
+    let visibleOnly = false
+    const Published = class Product extends Base {
+      static globalScopes = {
+        visible: (query: Where) => (visibleOnly ? query.where('title', '!=', 'Hidden') : query),
+      }
+    }
+    const fx = await mediaApp({ register: Published as unknown as ModelClassLike })
     const hidden = await fx.as(undefined, async () =>
       Number((await Product.forceCreate({ title: 'Hidden', owner_id: '1' }))['id']),
     )
     const item = await fx.as(undefined, async (s) =>
       s.add({ table: 'products', id: hidden }, 'gallery', { bytes: await image('png', 10, 10) }),
     )
-    type Where = { where(column: string, operator: string, value: unknown): unknown }
-    const Base = (Model as unknown as (table: string) => abstract new (...args: never[]) => object)(
-      'products',
-    )
-    class Published extends Base {
-      static globalScopes = { visible: (query: Where) => query.where('title', '!=', 'Hidden') }
-    }
-    fx.app.make(MediaServiceToken).register(Published as unknown as ModelClassLike)
+    visibleOnly = true
     expect(await fx.as(undefined, (s) => s.record('products', hidden))).toBeUndefined()
     expect(
       (await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: false }))).orphans,

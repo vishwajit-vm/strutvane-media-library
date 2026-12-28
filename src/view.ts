@@ -179,6 +179,30 @@ export function itemJson(item: MediaItem): Record<string, unknown> {
   }
 }
 
+/**
+ * An item in the media manager list for a reader who may not view its record: that it exists,
+ * where and what type, but not its name, file name, custom properties or picture details
+ * (RFC-0033 §8.1).
+ *
+ * @example
+ * redactedItemJson(item).name // null
+ */
+export function redactedItemJson(item: MediaItem): Record<string, unknown> {
+  return {
+    id: item.id,
+    model: item.model,
+    record: item.record,
+    collection: item.collection,
+    name: null,
+    file_name: null,
+    mime_type: item.mimeType,
+    size: item.size,
+    custom_properties: null,
+    created_at: item.createdAt,
+    redacted: true,
+  }
+}
+
 function nullableNumber(value: unknown): number | null {
   if (value === null || value === undefined) return null
   const number = Number(value)

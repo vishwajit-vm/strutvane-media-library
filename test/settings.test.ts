@@ -17,6 +17,7 @@ describe('resolveSettings', () => {
       routes: true,
       maxFileSize: 10 * 1024 * 1024,
       urlTtlSeconds: 300,
+      urlTtlMaxSeconds: 86_400,
       queue: { queue: 'default' },
       images: {
         driver: 'auto',
@@ -114,7 +115,7 @@ describe('resolveSettings', () => {
     [{ maxFileSize: true }, 'maxFileSize must be a size'],
     [{ maxFileSize: '51MB' }, 'maxFileSize must be a size from 1 byte to 50MB'],
     [{ maxFileSize: 0 }, 'from 1 byte'],
-    [{ urlTtlSeconds: 10 }, 'urlTtlSeconds must be a whole number from 30 to 604800'],
+    [{ urlTtlSeconds: 10 }, 'urlTtlSeconds must be a whole number from 30 to 86400'],
     [{ urlTtlSeconds: 1.5 }, 'urlTtlSeconds'],
     [{ queue: 'media' }, 'queue must be false, or an object'],
     [{ queue: { queue: 'a b' } }, 'queue.queue must be a queue name'],

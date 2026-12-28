@@ -26,11 +26,11 @@ import { currentTenant, runWithTenant } from '@strutvane/framework/database'
 import { describe, invalid, isMediaError, issue, isTenantRequired, MediaError } from '../errors.ts'
 import { COLLECTION_NAME, TABLE_NAME } from '../names.ts'
 import type { MutableRow } from '../orm.ts'
-import { mayBrowse, mayRecord } from '../policy.ts'
+import type { OwnerSource } from '../owners.ts'
+import { mayBrowse } from '../policy.ts'
 import { LINK_PURPOSE, type MediaService } from '../service.ts'
 import { isPlainObject } from '../settings.ts'
-import { readCapped, TooLarge } from '../streams.ts'
-import { itemJson, type MediaItem } from '../view.ts'
+import { itemJson, type MediaItem, redactedItemJson } from '../view.ts'
 import {
   isMediaId,
   parseBrowseQuery,
@@ -65,6 +65,13 @@ export interface MediaHandlers {
   file(ctx: HttpContext): Promise<Response>
   link(ctx: HttpContext): Promise<Response>
   signed(ctx: HttpContext): Promise<Response>
+}
+
+/** A record the caller may view, with its canonical key and its source (class and policy). */
+interface Visible {
+  readonly row: MutableRow
+  readonly key: string
+  readonly source: OwnerSource
 }
 
 /** Form fields an upload may carry besides the file. */
@@ -106,42 +113,40 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
     }
   }
 
-  /** The record in the URL, if the caller may view it; otherwise the same 404. */
-  const visibleRecord = async (
+  /** The record a table and key name, if the caller may view it (`undefined` otherwise). */
+  const viewable = async (
     table: string,
     id: string,
-    registry: PolicyRegistry,
     user: AuthUser,
-  ): Promise<{ readonly row: MutableRow; readonly model: string }> => {
-    if (!TABLE_NAME.test(table) || !Object.hasOwn(service.settings.models, table))
-      throw new MediaError('media_not_found')
-    const model = service.owner(table).model
-    const row = await service.record(table, id)
-    if (row === undefined || !(await mayRecord(registry, model, 'view', user, row)))
-      throw new MediaError('media_not_found')
-    return { row, model }
+  ): Promise<Visible | undefined> => {
+    if (!TABLE_NAME.test(table) || !Object.hasOwn(service.settings.models, table)) return undefined
+    const owned = await service.resolve(table, id)
+    if (owned.status !== 'found' || !(await owned.source.may('view', user, owned.row)))
+      return undefined
+    return { row: owned.row, key: owned.key, source: owned.source }
+  }
+
+  /** The record in the URL, if the caller may view it; otherwise the same 404. */
+  const visibleRecord = async (table: string, id: string, user: AuthUser): Promise<Visible> => {
+    const visible = await viewable(table, id, user)
+    if (visible === undefined) throw new MediaError('media_not_found')
+    return visible
   }
 
   /** The item in the URL and its record, if the caller may view the record; otherwise 404. */
   const visibleItem = async (
     ctx: HttpContext,
-    registry: PolicyRegistry,
     user: AuthUser,
-  ): Promise<{ readonly item: MediaItem; readonly row: MutableRow; readonly model: string }> => {
+  ): Promise<Visible & { readonly item: MediaItem }> => {
     const id = ctx.param('media')
     const item = isMediaId(id) ? await service.find(id) : undefined
     if (item === undefined) throw new MediaError('media_not_found')
-    const record = await visibleRecord(item.model, item.record, registry, user)
+    const record = await visibleRecord(item.model, item.record, user)
     return { item, ...record }
   }
 
-  const mustUpdate = async (
-    registry: PolicyRegistry,
-    model: string,
-    user: AuthUser,
-    row: MutableRow,
-  ): Promise<void> => {
-    if (!(await mayRecord(registry, model, 'update', user, row)))
+  const mustUpdate = async (visible: Visible, user: AuthUser): Promise<void> => {
+    if (!(await visible.source.may('update', user, visible.row)))
       throw new MediaError('media_forbidden')
   }
 
@@ -168,26 +173,41 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
           ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
           limit: query.limit,
         })
-        return json(200, { data: page.data.map(itemJson), next_cursor: page.nextCursor })
+        // The list shows that media exists; names, file names and properties only where the
+        // reader may view the record itself (one check per record, not per item).
+        const verdicts = new Map<string, Promise<boolean>>()
+        const data = []
+        for (const item of page.data) {
+          const id = `${item.model}\u0000${item.record}`
+          let verdict = verdicts.get(id)
+          if (verdict === undefined) {
+            verdict = viewable(item.model, item.record, user).then((v) => v !== undefined)
+            verdicts.set(id, verdict)
+          }
+          data.push(
+            (await verdict) ? { ...itemJson(item), redacted: false } : redactedItemJson(item),
+          )
+        }
+        return json(200, { data, next_cursor: page.nextCursor })
       }),
 
     recordMedia: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         const collection = parseCollectionQuery(ctx.query)
         const table = ctx.param('table')
-        const { row } = await visibleRecord(table, ctx.param('id'), registry, user)
+        const { key } = await visibleRecord(table, ctx.param('id'), user)
         if (collection !== undefined) collectionOf(table, collection)
-        const items = await service.list({ table, id: String(row['id']) }, collection)
+        const items = await service.list({ table, id: key }, collection)
         return json(200, { data: items.map(itemJson) })
       }),
 
     upload: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         parseNoQuery(ctx.query)
         const table = ctx.param('table')
-        const { row, model } = await visibleRecord(table, ctx.param('id'), registry, user)
+        const visible = await visibleRecord(table, ctx.param('id'), user)
         const collection = service.collection(table, collectionOf(table, ctx.param('collection')))
-        await mustUpdate(registry, model, user, row)
+        await mustUpdate(visible, user)
         const form = await parseMultipart(ctx.request, {
           maxFileSize: collection.maxSize,
           maxTotalSize: collection.maxSize,
@@ -218,21 +238,12 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
             }
           }
           if (issues.length > 0 || file === undefined) throw invalid(issues)
-          let bytes: Uint8Array
-          try {
-            bytes = await readCapped(file.stream(), collection.maxSize)
-          } catch (error) {
-            if (error instanceof TooLarge)
-              throw invalid([
-                issue(['file'], 'file_too_large', { max: collection.maxSize }, 'file'),
-              ])
-            throw error
-          }
           const name = form.fields['name']?.[0]
+          // Streamed: only a raster image (probed and stripped) is read into memory.
           const item = await service.add(
-            { table, id: String(row['id']) },
+            { table, id: visible.key },
             collection.name,
-            { bytes, name: file.clientName },
+            { stream: file.stream(), name: file.clientName },
             {
               ...(name === undefined ? {} : { name }),
               ...(properties === undefined ? {} : { customProperties: properties }),
@@ -245,30 +256,31 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
       }),
 
     reorder: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         parseNoQuery(ctx.query)
         const table = ctx.param('table')
-        const { row, model } = await visibleRecord(table, ctx.param('id'), registry, user)
+        const visible = await visibleRecord(table, ctx.param('id'), user)
         const collection = collectionOf(table, ctx.param('collection'))
-        await mustUpdate(registry, model, user, row)
+        await mustUpdate(visible, user)
         const body: unknown = await ctx.body()
         const ids = orderBody(body)
-        const items = await service.reorder({ table, id: String(row['id']) }, collection, ids)
+        const items = await service.reorder({ table, id: visible.key }, collection, ids)
         return json(200, { data: items.map(itemJson) })
       }),
 
     show: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         parseNoQuery(ctx.query)
-        const { item } = await visibleItem(ctx, registry, user)
+        const { item } = await visibleItem(ctx, user)
         return json(200, { data: itemJson(item) })
       }),
 
     update: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         parseNoQuery(ctx.query)
-        const { item, row, model } = await visibleItem(ctx, registry, user)
-        await mustUpdate(registry, model, user, row)
+        const visible = await visibleItem(ctx, user)
+        const { item } = visible
+        await mustUpdate(visible, user)
         const body: unknown = await ctx.body()
         const change = changeBody(body)
         const updated = await service.update(item.id, change)
@@ -276,25 +288,26 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
       }),
 
     destroy: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         parseNoQuery(ctx.query)
-        const { item, row, model } = await visibleItem(ctx, registry, user)
-        await mustUpdate(registry, model, user, row)
+        const visible = await visibleItem(ctx, user)
+        const { item } = visible
+        await mustUpdate(visible, user)
         await service.delete(item.id)
         return json(204, null)
       }),
 
     file: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         const variant = parseVariantQuery(ctx.query)
-        const { item } = await visibleItem(ctx, registry, user)
+        const { item } = await visibleItem(ctx, user)
         return fileResponse(await service.read(item, variant), 'private, no-store')
       }),
 
     link: (ctx) =>
-      serve(ctx, async (user, registry) => {
+      serve(ctx, async (user) => {
         const variant = parseVariantQuery(ctx.query)
-        const { item } = await visibleItem(ctx, registry, user)
+        const { item } = await visibleItem(ctx, user)
         const link = await service.temporaryUrl(item, { conversion: variant })
         return json(200, { url: link.url, expires_at: new Date(link.expiresAt).toISOString() })
       }),
