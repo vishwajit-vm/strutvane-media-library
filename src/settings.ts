@@ -158,7 +158,7 @@ const COLLECTION_KEYS = [
 const CONVERSION_KEYS = ['width', 'height', 'fit', 'format', 'quality'] as const
 const IMAGE_KEYS = ['driver', 'stripMetadata', 'maxPixels', 'maxDimension'] as const
 const QUEUE_KEYS = ['connection', 'queue'] as const
-const MIME_PATTERN = /^[a-z]+\/(?:\*|[a-z0-9][a-z0-9.+-]{0,99})$/
+const MIME_PATTERN = /^(?:\*\/\*|[a-z]+\/(?:\*|[a-z0-9][a-z0-9.+-]{0,99}))$/
 const QUEUE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/
 
 /**
