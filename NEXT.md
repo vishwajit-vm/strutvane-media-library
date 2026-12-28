@@ -15,8 +15,10 @@ Branch: `feat/media-library-0.1` (from `origin/main`, which held only README and
 - RFC-0033 accepted (hub#91, decision #165). §17 amendments adopted (4e1f3c0 and the review fixes after it): record sources (catalog when bound / `register()` / `plainRows` with explicit `model`, else boot fails); canonical `model_id` by key type; pending row in its own transaction, rollback cleanup, deferred deletes inside caller transactions, `media:clean --files` (≥ 1 h old, anchored keys); exact `video/mp4` for ISO media; redacted manager list; RFC-0029 §5.3 disk rules (links/junctions and case resolved); streamed non-raster uploads (source failures → `file_corrupt`, cleaned up); one conversion at a time per service with cancellation; `sharp.cache(false)`, missing vs broken sharp; `urlTtlMaxSeconds`; manager-list index.
 - Security review of the delta: no critical/high; every medium/low finding fixed with a regression test (`test/followups.test.ts`).
 
+- Gate 3× green on 26eb406 (lane a, 2026-12-29): 213 passed each run, no type errors; coverage 95.7/92.9/94.3/97.2, 95.6/92.8/94.3/97.2, 95.7/92.8/94.3/97.2 (statements/branches/functions/lines).
+
 ## Next
-- Gate 3× (lane a) on the head, push, mark the PR ready (do not merge).
+- PR #1 is ready for review (do not merge until the lead's go).
 - Then (needs the lead): npm trusted publisher + `RELEASE_ENABLED`, and the 0.1.0 version PR.
 
 ## Deviations from RFC-0033 to carry into the hub
