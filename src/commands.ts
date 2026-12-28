@@ -1,0 +1,81 @@
+/**
+ * `node strut media:clean`: finishes interrupted uploads and deletions, and removes media whose
+ * record is gone (RFC-0033 §9).
+ *
+ * @module
+ */
+import type { AnyCommand } from '@strutvane/framework/console'
+import { defineCommand } from '@strutvane/framework/console'
+import { runWithTenant } from '@strutvane/framework/database'
+import { MediaError } from './errors.ts'
+import type { CleanReport, MediaService } from './service.ts'
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/** What the command needs from the app. */
+export interface CleanCommandOptions {
+  readonly service: () => MediaService
+  readonly tenancy: boolean
+  /** Runs work inside the app (its database connection). */
+  readonly run: <T>(work: () => Promise<T>) => Promise<T>
+}
+
+/**
+ * The `media:clean` command.
+ *
+ * @example
+ * app.addCommand(cleanCommand({ service: () => service, tenancy: false, run: (work) => app.run(work) }))
+ */
+export function cleanCommand(options: CleanCommandOptions): AnyCommand {
+  return defineCommand({
+    name: 'media:clean',
+    description:
+      'Remove unfinished uploads, finish deletions and remove media whose record is gone',
+    details:
+      'Safe to run on a schedule and on two workers at once. With tenancy on, name the tenant with --tenant (the framework has no tenant directory yet): run it once per tenant.',
+    flags: {
+      tenant: { type: 'string', description: 'The tenant to clean (required with tenancy)' },
+      'dry-run': { type: 'boolean', description: 'Count only; change nothing' },
+      'older-than': {
+        type: 'string',
+        description: 'Minutes an upload may stay unfinished (default 60)',
+      },
+    },
+    examples: [
+      'node strut media:clean --dry-run',
+      'node strut media:clean --tenant=0193… --older-than=120',
+    ],
+    async run(ctx) {
+      const tenant = ctx.flags.tenant
+      if (tenant !== undefined && (typeof tenant !== 'string' || !UUID.test(tenant)))
+        throw usage('--tenant must be a tenant id (a lowercase UUID)')
+      if (options.tenancy && tenant === undefined)
+        throw usage('Tenancy is on: name the tenant with --tenant=<id>')
+      if (!options.tenancy && tenant !== undefined)
+        throw usage('Tenancy is off: leave out --tenant')
+      const raw = ctx.flags['older-than']
+      if (raw !== undefined && (typeof raw !== 'string' || !/^[0-9]{1,6}$/.test(raw)))
+        throw usage('--older-than must be a whole number of minutes')
+      const olderThanMinutes = raw === undefined ? 60 : Number(raw)
+      const dryRun = ctx.flags['dry-run'] === true
+      const work = (): Promise<CleanReport> => options.service().clean({ olderThanMinutes, dryRun })
+      const report = await options.run(() =>
+        typeof tenant === 'string' ? runWithTenant(tenant, work) : work(),
+      )
+      const verb = dryRun ? 'Would remove' : 'Removed'
+      ctx.out.success(
+        `${verb} ${report.pending} unfinished upload(s), ${report.deleting} pending deletion(s) and ${report.orphans} orphaned item(s).`,
+      )
+      if (report.failed > 0)
+        ctx.out.info(`${report.failed} item(s) could not be removed this time; run it again later.`)
+      return { data: { ...report, dryRun } }
+    },
+  })
+}
+
+function usage(message: string): MediaError {
+  return new MediaError('media_invalid_config', {
+    message,
+    hint: 'See node strut media:clean --help.',
+  })
+}
