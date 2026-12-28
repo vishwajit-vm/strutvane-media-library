@@ -115,6 +115,7 @@ export const ISSUE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   file_type_not_allowed: 'This type of file is not allowed here.',
   file_corrupt: 'The file could not be read as the image it claims to be.',
   image_too_large: 'The image may have at most :max pixels, and at most :side pixels per side.',
+  too_many_frames: 'The animation may have at most :max frames.',
   too_many_files: 'This collection holds at most :max files.',
   invalid_order: 'Give every item of the collection exactly once.',
   invalid_type: 'The :attribute has the wrong type.',

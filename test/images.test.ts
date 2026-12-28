@@ -11,10 +11,13 @@ import { formatOf, probeImage } from '../src/image/probe.ts'
 import { stripMetadata } from '../src/image/strip.ts'
 import {
   animatedGif,
+  animatedWebp,
+  apng,
   contains,
   gifWithComments,
   gifWithFrame,
   image,
+  plantedJpeg,
   pngHeader,
   polyglot,
 } from './helpers/images.ts'
@@ -24,7 +27,13 @@ const FORMATS = ['jpeg', 'png', 'webp', 'gif'] as const
 describe('probeImage', () => {
   it.each(FORMATS)('reads the size of a real %s', async (format) => {
     const bytes = await image(format, 123, 45)
-    expect(probeImage(bytes)).toEqual({ format, width: 123, height: 45, animated: false })
+    expect(probeImage(bytes)).toEqual({
+      format,
+      width: 123,
+      height: 45,
+      animated: false,
+      frames: 1,
+    })
   })
 
   it('reads a declared size without decoding (a 50,000 × 50,000 PNG of 57 bytes)', () => {
@@ -60,8 +69,8 @@ describe('probeImage', () => {
   })
 
   it('flags animation', async () => {
-    expect(probeImage(animatedGif(2))?.animated).toBe(true)
-    expect(probeImage(animatedGif(1))?.animated).toBe(false)
+    expect(probeImage(animatedGif(2))).toMatchObject({ animated: true, frames: 2 })
+    expect(probeImage(animatedGif(1))).toMatchObject({ animated: false, frames: 1 })
   })
 
   it('refuses zero sizes, unknown formats, truncation and inconsistent headers', async () => {
@@ -288,5 +297,60 @@ describe('EXIF orientation', () => {
     noTag[16] = 0x01
     noTag[17] = 0x13
     expect(exifOrientation(noTag)).toBeUndefined()
+  })
+})
+
+describe('frame counts', () => {
+  it('reads an APNG’s declared frame count and counts animated WebP frames', async () => {
+    expect(probeImage(apng(await image('png', 10, 10), 1_000_000))).toMatchObject({
+      animated: true,
+      frames: 1_000_000,
+    })
+    expect(probeImage(apng(await image('png', 10, 10), 0))).toMatchObject({
+      animated: false,
+      frames: 1,
+    })
+    const still = await image('webp', 16, 16)
+    expect(probeImage(animatedWebp(still, 16, 16, 'x'))).toMatchObject({
+      animated: true,
+      frames: 2,
+      width: 16,
+    })
+  })
+})
+
+describe('payloads inside kept segments (regression)', () => {
+  it('rebuilds JFIF and Adobe segments from their fixed fields and drops JPGn markers', async () => {
+    const jpeg = await image('jpeg', 40, 30)
+    const planted = plantedJpeg(jpeg, 'GPS=51.5;<script>x</script>')
+    expect(contains(planted, '<script>')).toBe(true)
+    const clean = stripMetadata(planted, 'jpeg')
+    if (clean === undefined) throw new Error('strip failed')
+    expect(contains(clean, '<script>')).toBe(false)
+    expect(contains(clean, 'GPS=')).toBe(false)
+    expect(probeImage(clean)).toMatchObject({ width: 40, height: 30 })
+    expect(await sharp(clean).raw().toBuffer()).toEqual(await sharp(jpeg).raw().toBuffer())
+    // The rebuilt JFIF segment is the fixed 16-byte form, first after SOI.
+    expect([...clean.subarray(2, 6)]).toEqual([0xff, 0xe0, 0x00, 0x10])
+  })
+
+  it('drops unknown sub-chunks inside animated WebP frames and keeps the animation', async () => {
+    const still = await image('webp', 16, 16)
+    const animated = animatedWebp(still, 16, 16, 'SECRET-ANMF-XMP')
+    expect((await sharp(animated, { animated: true }).metadata()).pages).toBe(2)
+    const clean = stripMetadata(animated, 'webp')
+    if (clean === undefined) throw new Error('strip failed')
+    expect(contains(clean, 'SECRET-ANMF-XMP')).toBe(false)
+    expect((await sharp(clean, { animated: true }).metadata()).pages).toBe(2)
+    expect(probeImage(clean)).toMatchObject({ frames: 2, width: 16, height: 16 })
+  })
+
+  it('refuses a broken animation frame', async () => {
+    const still = await image('webp', 16, 16)
+    const animated = Uint8Array.from(animatedWebp(still, 16, 16, 'x'))
+    // Make the first ANMF claim fewer bytes than its 16-byte header.
+    const at = Buffer.from(animated).indexOf('ANMF')
+    animated.set([4, 0, 0, 0], at + 4)
+    expect(stripMetadata(animated, 'webp')).toBeUndefined()
   })
 })

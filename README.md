@@ -56,7 +56,7 @@ export default defineConfig((env) => ({
     },
     deals: { model: 'Opportunity', collections: { files: { accept: ['application/pdf', 'image/*'] } } },
   },
-  images: { stripMetadata: true, maxPixels: 40_000_000, maxDimension: 12_000, driver: 'auto' },
+  images: { stripMetadata: true, maxPixels: 40_000_000, maxDimension: 12_000, maxFrames: 300, driver: 'auto' },
 }))
 ```
 
@@ -109,9 +109,12 @@ Mounted in the `api` group (CSRF on unsafe methods, rate limiting). Problems are
 ## Security notes
 
 - Types come from the bytes (`detectMime`); wildcards like `image/*` never match active content such as SVG. Allow `image/svg+xml` explicitly only if you need it; it is stored as uploaded and always served as an attachment.
-- Image sizes are read from the headers before anything is decoded: a file declaring more than `maxPixels` pixels or a side over `maxDimension` is refused (`image_too_large`), and sharp decodes with the same pixel limit, one frame only and a timeout.
+- Image sizes are read from the headers before anything is decoded: a file declaring more than `maxPixels` pixels or a side over `maxDimension` is refused (`image_too_large`), so is an animation with more than `maxFrames` frames (`too_many_frames`) or more than a billion pixels over all frames; sharp decodes with the same pixel limit, one frame only and a timeout.
+- With stripping on, image types the stripper can't clean (TIFF, BMP, …) are accepted only when a collection names them exactly (`accept: ['image/tiff']`), never through `image/*`; they are then stored as uploaded.
 - Client file names are reduced to a safe base name; storage keys are always derived as `media/<uuid>/<variant>.<ext>`, never taken from the request or read back from the database.
 - Use a private disk. Media is reachable only through a policy check or a signed link.
+- With tenancy on, the media table must have the tenant column: the app refuses to boot otherwise (install with teams on, or add `t.tenant()` in a migration).
+- In a single-file collection the newest upload wins, whatever order concurrent uploads finish in.
 
 Threat model and residual risks: RFC-0033 §12.
 

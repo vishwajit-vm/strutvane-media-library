@@ -7,13 +7,23 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { type StorageManager, StorageManagerToken } from '@strutvane/framework'
 import type { StorageDisk } from '@strutvane/framework/contracts'
-import { sql } from '@strutvane/framework/database'
+import { Model, sql } from '@strutvane/framework/database'
 import sharp from 'sharp'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { MediaError } from '../src/errors.ts'
 import { type ImageDriver, pureDriver } from '../src/image/driver.ts'
-import type { MediaService } from '../src/service.ts'
-import { Document, type MediaApp, mediaApp, Product } from './helpers/app.ts'
+import type { ModelClassLike } from '../src/orm.ts'
+import { CONVERSION_BUDGET_MS, type MediaService } from '../src/service.ts'
+import { MediaServiceToken } from '../src/tokens.ts'
+import {
+  DEFAULT_SETTINGS,
+  Document,
+  type MediaApp,
+  mediaApp,
+  Product,
+  TENANT_A,
+  useUnscopedMediaSchema,
+} from './helpers/app.ts'
 import { contains, image, PDF, pngHeader, polyglot, SCRIPT_SVG } from './helpers/images.ts'
 
 async function product(fx: MediaApp, tenant?: string): Promise<number> {
@@ -581,5 +591,170 @@ describe('disk failures', () => {
     )
     await fx.as(undefined, (s) => s.delete(item.id))
     expect(files(fx)).toContain(`${victim.id}/original.png`)
+  })
+})
+
+describe('security review regressions', () => {
+  it('a tenancy app whose media table has no tenant column refuses to boot, and clean refuses too', async () => {
+    await expect(mediaApp({ tenancy: true, mediaTenancy: false })).rejects.toThrow(
+      /no tenant column/,
+    )
+    const fx = await mediaApp({ tenancy: true })
+    await useUnscopedMediaSchema()
+    await expect(
+      fx.as(TENANT_A, (s) => s.clean({ olderThanMinutes: 60, dryRun: false })),
+    ).rejects.toMatchObject({
+      code: 'media_invalid_config',
+    })
+  })
+
+  it('the orphan sweep ignores the app’s global scopes: a hidden record keeps its media', async () => {
+    const fx = await mediaApp()
+    const hidden = await fx.as(undefined, async () =>
+      Number((await Product.forceCreate({ title: 'Hidden', owner_id: '1' }))['id']),
+    )
+    const item = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id: hidden }, 'gallery', { bytes: await image('png', 10, 10) }),
+    )
+    type Where = { where(column: string, operator: string, value: unknown): unknown }
+    const Base = (Model as unknown as (table: string) => abstract new (...args: never[]) => object)(
+      'products',
+    )
+    class Published extends Base {
+      static globalScopes = { visible: (query: Where) => query.where('title', '!=', 'Hidden') }
+    }
+    fx.app.make(MediaServiceToken).register(Published as unknown as ModelClassLike)
+    expect(await fx.as(undefined, (s) => s.record('products', hidden))).toBeUndefined()
+    expect(
+      (await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: false }))).orphans,
+    ).toBe(0)
+    expect(await fx.as(undefined, (s) => s.find(item.id))).toBeDefined()
+  })
+
+  it('two uploads to a single-file collection at once leave exactly the newer one, and no stray file', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const real: StorageManager = fx.app.make(StorageManagerToken)
+    let release: () => void = () => undefined
+    let entered: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    let first = true
+    const pausing = (disk: StorageDisk): StorageDisk =>
+      new Proxy(disk, {
+        get(target, prop, receiver) {
+          const value: unknown = Reflect.get(target, prop, receiver)
+          if (typeof value !== 'function') return value
+          if (prop !== 'put') return value.bind(target)
+          return async (...args: unknown[]) => {
+            if (first) {
+              first = false
+              entered()
+              await gate
+            }
+            return value.apply(target, args)
+          }
+        },
+      })
+    fx.app.container.value(
+      StorageManagerToken,
+      new Proxy(real, {
+        get(target, prop, receiver) {
+          const value: unknown = Reflect.get(target, prop, receiver)
+          if (typeof value !== 'function') return value
+          if (prop === 'disk' || prop === 'forTenant' || prop === 'defaultDisk')
+            return (...args: unknown[]) => pausing(value.apply(target, args) as StorageDisk)
+          return value.bind(target)
+        },
+      }),
+    )
+    const older = fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('png', 10, 10) }),
+    )
+    await inside
+    const newer = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('webp', 10, 10) }),
+    )
+    release()
+    const late = await older
+    const list = await fx.as(undefined, (s) => s.list({ table: 'products', id }, 'avatar'))
+    // The newer row wins although the older upload finished last; the older one leaves nothing.
+    expect(list.map((item) => item.id)).toEqual([newer.id])
+    expect(late.id).not.toBe(newer.id)
+    expect(files(fx)).toEqual([`${newer.id}/original.webp`])
+  })
+
+  it('deleting an item removes every file in its folder, also ones its row does not list', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const item = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('png', 10, 10) }),
+    )
+    const disk = fx.app.make(StorageManagerToken).disk('local')
+    await disk.put(`media/${item.id}/thumb.png`, new Uint8Array([1]))
+    await disk.put(`media/${item.id}/old-name.jpg`, new Uint8Array([1]))
+    await fx.as(undefined, (s) => s.delete(item.id))
+    expect(files(fx)).toEqual([])
+  })
+
+  it('conversions are made from the item’s own original, never from a stored key', async () => {
+    const fx = await mediaApp({ settings: { ...DEFAULT_SETTINGS, queue: false } })
+    const id = await product(fx)
+    const victim = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('png', 100, 100) }),
+    )
+    const item = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'gallery', { bytes: await image('jpeg', 64, 48) }),
+    )
+    await fx.raw(
+      sql`UPDATE media SET storage_key = ${`media/${victim.id}/original.png`}, conversions = ${'{"card":{"state":"pending"}}'} WHERE uuid = ${item.id}`,
+    )
+    await fx.as(undefined, (s) => s.convert(item.id))
+    expect((await fx.as(undefined, (s) => s.find(item.id)))?.conversions['card']).toMatchObject({
+      state: 'done',
+      width: 40,
+      height: 30,
+    })
+  })
+
+  it('saves progress after each conversion and marks the rest failed once the time budget is spent', async () => {
+    let clock = 0
+    const calls: string[] = []
+    const counting: ImageDriver = {
+      name: 'counting',
+      resizes: true,
+      async convert(bytes, spec) {
+        calls.push(String(spec.width))
+        clock += CONVERSION_BUDGET_MS + 1 // the first conversion spends the whole budget
+        return {
+          bytes: bytes.subarray(0, 10),
+          mime: 'image/webp',
+          width: spec.width ?? 1,
+          height: 1,
+        }
+      },
+    }
+    const fx = await mediaApp({ driver: counting, settings: { ...DEFAULT_SETTINGS, queue: false } })
+    const id = await product(fx)
+    const bytes = await image('jpeg', 64, 48)
+    const spy = vi.spyOn(performance, 'now').mockImplementation(() => clock)
+    try {
+      const item = await fx.as(undefined, (s) =>
+        s.add({ table: 'products', id }, 'gallery', { bytes }),
+      )
+      const states = Object.values(
+        (await fx.as(undefined, (s) => s.find(item.id)))?.conversions ?? {},
+      ).map((c) => c.state)
+      expect(calls).toHaveLength(1)
+      expect(states.filter((state) => state === 'done')).toHaveLength(1)
+      expect(states.filter((state) => state === 'failed')).toHaveLength(states.length - 1)
+      expect(fx.logger.messages('warn')).toContain('media: conversions ran out of time')
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

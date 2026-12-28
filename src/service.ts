@@ -28,7 +28,14 @@ import type { ImageDriver } from './image/driver.ts'
 import { formatOf } from './image/probe.ts'
 import { extensionFor, inspectFile } from './inspect.ts'
 import { MEDIA_UUID, ORIGINAL, RECORD_KEY, RESPONSIVE_PREFIX } from './names.ts'
-import { type ModelClassLike, type MutableRow, mediaModel, type RowModel, rowModel } from './orm.ts'
+import {
+  type ModelClassLike,
+  type MutableRow,
+  mediaIsTenantScoped,
+  mediaModel,
+  type RowModel,
+  rowModel,
+} from './orm.ts'
 import { checkProperties, type Properties } from './properties.ts'
 import type {
   CollectionSettings,
@@ -56,6 +63,18 @@ export const CONVERSION_TIMEOUT_SECONDS = 30
 
 /** The longest display name. */
 export const MAX_NAME_LENGTH = 255
+
+/** The extensions conversions can be written with (webp, jpeg, png). */
+const OUTPUT_EXTENSIONS: readonly string[] = Object.freeze(['webp', 'jpg', 'png'])
+
+/** A file name this package writes inside an item's folder (`thumb.webp`, `original.jpg`). */
+const SAFE_LEAF = /^[a-z][a-z0-9_-]{0,63}\.[a-z0-9]{1,8}$/
+
+/** Pages of a folder listing read when deleting an item (100 names each). */
+const MAX_LIST_PAGES = 10
+
+/** The share of a conversion job's 300 s timeout spent before the rest is marked failed. */
+export const CONVERSION_BUDGET_MS = 240_000
 
 /** Rows handled per batch by `clean`. */
 export const CLEAN_BATCH = 500
@@ -355,7 +374,21 @@ export class MediaService {
       throw new MediaError('media_unavailable')
     }
     await this.#guard(() => set(row, { status: 'ready' }))
-    if (collection.single) await this.#replaceOthers(owner.table, recordKey, collection.name, uuid)
+    if (collection.single) {
+      const superseded = await this.#replaceOthers(
+        owner.table,
+        recordKey,
+        collection.name,
+        Number(row['id']),
+      )
+      // A newer upload became ready first: it wins, and this one goes (its file too).
+      if (superseded) {
+        await this.#remove(row).catch((error: unknown) => {
+          this.#log().warn('media: removing a superseded item failed', describe(error))
+        })
+        return itemOf(row)
+      }
+    }
     if (Object.keys(planned).length > 0) await this.#queue(uuid)
     // Re-read: conversions made in the request (or by a sync queue) show in the answer.
     const fresh = await this.#row(uuid).catch(() => undefined)
@@ -596,50 +629,72 @@ export class MediaService {
     }
     const disk = this.#disk()
     const original = await readCapped(
-      await disk.get(String(row['storage_key'])),
+      await disk.get(originalKey(item)),
       this.settings.maxFileSize,
     ).catch((error: unknown) => {
       this.#log().warn('media: reading an original for conversion failed', describe(error))
       throw error instanceof TooLarge ? new MediaError('media_unavailable') : error
     })
     const made: string[] = []
+    const started = performance.now()
     for (const [name] of todo) {
       signal?.throwIfAborted()
-      const spec = this.#spec(name)
-      if (spec === undefined) {
-        next[name] = { state: 'skipped', reason: 'not_an_image' }
-        continue
+      if (performance.now() - started > CONVERSION_BUDGET_MS) {
+        // Out of time: what is left is marked failed (a later convert() retries it) instead of the
+        // queue retrying the whole job, so one slow file can't hold a worker three times over.
+        this.#log().warn('media: conversions ran out of time', { conversion: name })
+        next[name] = { state: 'failed', reason: 'conversion_failed' }
+      } else {
+        const result = await this.#convertOne(driver, disk, original, uuid, name, signal)
+        next[name] = result.record
+        if (result.key !== undefined) made.push(result.key)
       }
-      try {
-        const out = await driver.convert(
-          original,
-          spec,
-          { maxPixels: this.settings.images.maxPixels, timeoutSeconds: CONVERSION_TIMEOUT_SECONDS },
-          signal,
-        )
-        const key = keyFor(uuid, name, spec.format === 'jpeg' ? 'jpg' : spec.format)
-        await disk.put(key, out.bytes, { contentType: out.mime, visibility: 'private' })
-        made.push(key)
-        next[name] = {
+      // Progress is saved after every conversion, so a retry after a crash or timeout continues
+      // instead of starting over. The item may have been deleted meanwhile: then the new files go.
+      const current = await this.#row(uuid)
+      if (current === undefined) {
+        for (const key of made) await disk.delete(key).catch(() => undefined)
+        return
+      }
+      await this.#guard(() => set(current, { conversions: JSON.stringify(next) }))
+    }
+  }
+
+  /** Make and store one conversion; the record to save and the key written (if any). */
+  async #convertOne(
+    driver: ImageDriver,
+    disk: StorageDisk,
+    original: Uint8Array,
+    uuid: string,
+    name: string,
+    signal: AbortSignal | undefined,
+  ): Promise<{ readonly record: ConversionRecord; readonly key?: string }> {
+    const spec = this.#spec(name)
+    if (spec === undefined) return { record: { state: 'skipped', reason: 'not_an_image' } }
+    try {
+      const out = await driver.convert(
+        original,
+        spec,
+        { maxPixels: this.settings.images.maxPixels, timeoutSeconds: CONVERSION_TIMEOUT_SECONDS },
+        signal,
+      )
+      const key = keyFor(uuid, name, spec.format === 'jpeg' ? 'jpg' : spec.format)
+      await disk.put(key, out.bytes, { contentType: out.mime, visibility: 'private' })
+      return {
+        key,
+        record: {
           state: 'done',
           mime: out.mime,
           width: out.width,
           height: out.height,
           size: out.bytes.length,
-        }
-      } catch (error) {
-        if (signal?.aborted === true) throw error
-        this.#log().warn('media: a conversion failed', { conversion: name, ...describe(error) })
-        next[name] = { state: 'failed', reason: 'conversion_failed' }
+        },
       }
+    } catch (error) {
+      if (signal?.aborted === true) throw error
+      this.#log().warn('media: a conversion failed', { conversion: name, ...describe(error) })
+      return { record: { state: 'failed', reason: 'conversion_failed' } }
     }
-    // The item may have been deleted while converting: then the new files go too.
-    const current = await this.#row(uuid)
-    if (current === undefined) {
-      for (const key of made) await disk.delete(key).catch(() => undefined)
-      return
-    }
-    await this.#guard(() => set(current, { conversions: JSON.stringify(next) }))
   }
 
   /**
@@ -684,6 +739,9 @@ export class MediaService {
     readonly olderThanMinutes: number
     readonly dryRun: boolean
   }): Promise<CleanReport> {
+    // Fail closed: an unscoped media table in a tenancy app would make every other tenant's
+    // media look orphaned from inside one tenant.
+    if (this.#deps.tenancy && !mediaIsTenantScoped()) throw unscopedMedia()
     const media = mediaModel()
     const cutoff = this.#deps.now() - options.olderThanMinutes * 60_000
     let pending = 0
@@ -723,7 +781,9 @@ export class MediaService {
       }
     }
     for (const table of Object.keys(this.settings.models)) {
-      const owners = this.#owner(table)
+      // The raw table, not a registered model class: an app's global scopes (published only, the
+      // current user's rows) must never make a live record look gone and its media deleted.
+      const owners = rowModel(table)
       const trashed = owners.info().columns.has('deleted_at')
       let after = 0
       for (;;) {
@@ -813,26 +873,23 @@ export class MediaService {
     }
   }
 
-  /** Remove an item's files and row (claiming it first by status). */
+  /**
+   * Remove an item's files and row (claiming it first by status). Every file under the item's
+   * own `media/<uuid>/` folder goes, whatever the row says about it: a conversion interrupted
+   * after its file was written (still `pending`) or made under an older config leaves no file.
+   */
   async #remove(row: MutableRow): Promise<void> {
     if (row['status'] !== 'deleting') await this.#guard(() => set(row, { status: 'deleting' }))
     const disk = this.#disk()
     const uuid = String(row['uuid'])
-    // Derived like every other key (never read from the row): the original's extension follows
-    // the stored type, so a hand-edited storage_key can't point the delete at another file.
-    const keys = [keyFor(uuid, ORIGINAL, extensionFor(String(row['mime_type'])))]
-    for (const [name, record] of Object.entries(readConversions(row['conversions']))) {
-      const spec = this.#spec(name)
-      if (spec !== undefined && record.state === 'done')
-        keys.push(keyFor(uuid, name, spec.format === 'jpeg' ? 'jpg' : spec.format))
-    }
     try {
       // A uuid that isn't one (a hand-edited row) never names a path: its files are left alone.
-      for (const key of MEDIA_UUID.test(uuid) ? keys : []) {
-        await disk.delete(key).catch((error: unknown) => {
-          if (!(error instanceof FileNotFoundError)) throw error
-        })
-      }
+      if (MEDIA_UUID.test(uuid))
+        for (const key of await this.#keysOf(disk, row, uuid)) {
+          await disk.delete(key).catch((error: unknown) => {
+            if (!(error instanceof FileNotFoundError)) throw error
+          })
+        }
     } catch (error) {
       this.#log().warn('media: deleting files failed; media:clean will retry', describe(error))
       throw new MediaError('media_unavailable')
@@ -840,23 +897,62 @@ export class MediaService {
     await this.#guard(() => row.delete())
   }
 
-  /** In a single-file collection, delete every other item once the new one is ready. */
+  /**
+   * The keys to delete for an item: the derived original and every derivable conversion key
+   * (named in the row or configured, in every output format), plus whatever the disk lists under
+   * the item's folder. Listed names are rebuilt under `media/<uuid>/`, never used as given.
+   */
+  async #keysOf(disk: StorageDisk, row: MutableRow, uuid: string): Promise<string[]> {
+    const keys = new Set([keyFor(uuid, ORIGINAL, extensionFor(String(row['mime_type'])))])
+    const names = new Set([
+      ...Object.keys(readConversions(row['conversions'])),
+      ...Object.keys(this.settings.conversions),
+    ])
+    for (const name of names)
+      for (const extension of OUTPUT_EXTENSIONS) keys.add(keyFor(uuid, name, extension))
+    const prefix = `media/${uuid}/`
+    let cursor: string | undefined
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const listed = await disk.list(prefix, {
+        limit: 100,
+        ...(cursor === undefined ? {} : { cursor }),
+      })
+      for (const file of listed.items) {
+        const leaf = file.key.slice(file.key.lastIndexOf('/') + 1)
+        if (SAFE_LEAF.test(leaf)) keys.add(`${prefix}${leaf}`)
+      }
+      cursor = listed.nextCursor
+      if (cursor === undefined) break
+    }
+    return [...keys]
+  }
+
+  /**
+   * In a single-file collection, once an item is ready: delete the older ready items, and say
+   * whether a newer one is already ready (then the caller removes this one). The newest row
+   * always wins, whatever order uploads finish in, and a concurrent upload's pending row is never
+   * touched, so two uploads can neither both stay nor remove each other.
+   */
   async #replaceOthers(
     table: string,
     key: string,
     collection: string,
-    keep: string,
-  ): Promise<void> {
+    newId: number,
+  ): Promise<boolean> {
     const rows = await this.#guard(() =>
       mediaModel()
         .query()
         .where('model_type', table)
         .where('model_id', key)
         .where('collection', collection)
+        .where('status', 'ready')
         .get(),
     )
+    let superseded = false
     for (const row of rows) {
-      if (row['uuid'] === keep) continue
+      const id = Number(row['id'])
+      if (id > newId) superseded = true
+      if (id >= newId) continue
       try {
         await this.#remove(row)
       } catch (error) {
@@ -864,6 +960,7 @@ export class MediaService {
         this.#log().warn('media: removing a replaced item failed', describe(error))
       }
     }
+    return superseded
   }
 
   async #queue(uuid: string): Promise<void> {
@@ -944,6 +1041,14 @@ function originalKey(item: MediaItem): string {
   return keyFor(item.id, ORIGINAL, extensionFor(item.mimeType))
 }
 
+function unscopedMedia(): MediaError {
+  return new MediaError('media_invalid_config', {
+    message:
+      'Tenancy is on, but the media table has no tenant column (it was migrated before teams were turned on).',
+    hint: 'Add the tenant column to the media table in a migration (t.tenant()) and run node strut migrate.',
+  })
+}
+
 function set(row: MutableRow, values: Readonly<Record<string, unknown>>): Promise<unknown> {
   Object.assign(row, values)
   return row.save()
@@ -980,3 +1085,5 @@ function baseName(fileName: string): string {
   const base = dot > 0 ? fileName.slice(0, dot) : fileName
   return base.slice(0, MAX_NAME_LENGTH)
 }
+
+export { unscopedMedia }

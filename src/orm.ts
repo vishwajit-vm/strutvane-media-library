@@ -35,6 +35,8 @@ export interface RowQuery<TRow = MutableRow> {
 /** A column's facts from the app's schema snapshot. */
 export interface ColumnFacts {
   readonly kind: string
+  /** The table's tenant column (`t.tenant()`). */
+  readonly tenant?: boolean
 }
 
 /** The model-class members the package calls. */
@@ -86,6 +88,21 @@ export function hasTable(table: string): boolean {
   try {
     rowModel(table).info()
     return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Is the `media` table tenant-scoped (it has a `t.tenant()` column)? `false` when it is missing
+ * from the schema too.
+ *
+ * @example
+ * mediaIsTenantScoped() // true after a tenancy install
+ */
+export function mediaIsTenantScoped(): boolean {
+  try {
+    return [...mediaModel().info().columns.values()].some((column) => column.tenant === true)
   } catch {
     return false
   }

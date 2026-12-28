@@ -18,7 +18,13 @@ describe('resolveSettings', () => {
       maxFileSize: 10 * 1024 * 1024,
       urlTtlSeconds: 300,
       queue: { queue: 'default' },
-      images: { driver: 'auto', stripMetadata: true, maxPixels: 40_000_000, maxDimension: 12_000 },
+      images: {
+        driver: 'auto',
+        stripMetadata: true,
+        maxPixels: 40_000_000,
+        maxDimension: 12_000,
+        maxFrames: 300,
+      },
       conversions: {},
       models: {},
     })
@@ -32,7 +38,13 @@ describe('resolveSettings', () => {
       maxFileSize: '2MB',
       urlTtlSeconds: 60,
       queue: { connection: 'redis', queue: 'images' },
-      images: { driver: 'pure', stripMetadata: false, maxPixels: 1000, maxDimension: 100 },
+      images: {
+        driver: 'pure',
+        stripMetadata: false,
+        maxPixels: 1000,
+        maxDimension: 100,
+        maxFrames: 5,
+      },
       conversions: {
         thumb: { width: 100 },
         banner: { height: 50, fit: 'cover', format: 'png', quality: 90 },
@@ -113,6 +125,7 @@ describe('resolveSettings', () => {
     [{ images: { stripMetadata: 'no' } }, 'images.stripMetadata must be true or false'],
     [{ images: { maxPixels: 0 } }, 'images.maxPixels'],
     [{ images: { maxDimension: 70_000 } }, 'images.maxDimension'],
+    [{ images: { maxFrames: 0 } }, 'images.maxFrames'],
     [{ conversions: [] }, 'conversions must be an object'],
     [{ conversions: { original: { width: 1 } } }, 'conversions.original must be a lowercase name'],
     [{ conversions: { 'responsive-1': { width: 1 } } }, 'conversions.responsive-1'],

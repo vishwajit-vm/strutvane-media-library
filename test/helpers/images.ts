@@ -197,8 +197,11 @@ export const HTML: Uint8Array = new TextEncoder().encode(
   '<!DOCTYPE html><html><body><script>alert(1)</script></body></html>',
 )
 
-/** A looping animated GIF of `frames` 2 × 2 frames, built by hand. */
-export function animatedGif(frames: number): Uint8Array {
+/**
+ * A looping animated GIF of `frames` frames, built by hand. Each frame's descriptor says
+ * `side × side` (the probe reads descriptors only; the image data is a 2 × 2 block).
+ */
+export function animatedGif(frames: number, side = 2): Uint8Array {
   const le = (n: number): number[] => [n & 0xff, (n >> 8) & 0xff]
   const frame = [
     0x21,
@@ -212,8 +215,8 @@ export function animatedGif(frames: number): Uint8Array {
     0x2c,
     ...le(0),
     ...le(0),
-    ...le(2),
-    ...le(2),
+    ...le(side),
+    ...le(side),
     0x00,
     0x02,
     0x02,
@@ -250,5 +253,92 @@ export function animatedGif(frames: number): Uint8Array {
     0x00,
     ...Array.from({ length: frames }, () => frame).flat(),
     0x3b,
+  ])
+}
+
+function u32le(value: number): number[] {
+  return [value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff]
+}
+
+function riffChunk(type: string, body: readonly number[]): number[] {
+  return [
+    ...Buffer.from(type, 'latin1'),
+    ...u32le(body.length),
+    ...body,
+    ...(body.length % 2 === 1 ? [0] : []),
+  ]
+}
+
+/** A PNG with an `acTL` chunk declaring `frames` frames (an APNG header) inserted after IHDR. */
+export function apng(png: Uint8Array, frames: number): Uint8Array {
+  const body = [...Buffer.from('acTL'), ...u32be(frames), ...u32be(0)]
+  const chunk = [...u32be(8), ...body, 0, 0, 0, 0] // CRCs are not checked by the probe or stripper
+  return Uint8Array.from([...png.subarray(0, 33), ...chunk, ...png.subarray(33)])
+}
+
+/**
+ * An animated WebP of two frames built by hand from a still lossy WebP's `VP8 ` chunk, with an
+ * extra `XMP ` sub-chunk planted inside each `ANMF` frame.
+ */
+export function animatedWebp(
+  still: Uint8Array,
+  width: number,
+  height: number,
+  planted: string,
+): Uint8Array {
+  const vp8Size = Buffer.from(still).readUInt32LE(16)
+  const vp8 = [...still.subarray(12, 20 + vp8Size + (vp8Size % 2))]
+  const u24 = (n: number): number[] => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff]
+  const frame = [
+    ...u24(0),
+    ...u24(0),
+    ...u24(width - 1),
+    ...u24(height - 1),
+    ...u24(100),
+    0,
+    ...vp8,
+    ...riffChunk('XMP ', [...Buffer.from(planted, 'latin1')]),
+  ]
+  const body = [
+    ...riffChunk('VP8X', [0x02, 0, 0, 0, ...u24(width - 1), ...u24(height - 1)]),
+    ...riffChunk('ANIM', [0, 0, 0, 0, 0, 0]),
+    ...riffChunk('ANMF', frame),
+    ...riffChunk('ANMF', frame),
+  ]
+  return Uint8Array.from([
+    ...Buffer.from('RIFF'),
+    ...u32le(body.length + 4),
+    ...Buffer.from('WEBP'),
+    ...body,
+  ])
+}
+
+/**
+ * A JPEG with payloads hidden in segments a naive stripper keeps: the tail of a JFIF APP0 (where
+ * a thumbnail lives), the tail of an Adobe APP14, a JPG0 (FFF0) and a JPG (FFC8) segment.
+ */
+export function plantedJpeg(jpeg: Uint8Array, secret: string): Uint8Array {
+  const text = [...Buffer.from(secret, 'latin1')]
+  const segment = (marker: number, payload: readonly number[]): number[] => [
+    0xff,
+    marker,
+    ((payload.length + 2) >> 8) & 0xff,
+    (payload.length + 2) & 0xff,
+    ...payload,
+  ]
+  const jfif = [...Buffer.from('JFIF\0', 'latin1'), 1, 1, 0, 0, 1, 0, 1, 0, 0, ...text]
+  // Transform 1 (YCbCr), so the planted segment doesn't change how the picture decodes.
+  const adobe = [...Buffer.from('Adobe', 'latin1'), 0, 100, 0, 0, 0, 0, 1, ...text]
+  // Skip the original APP0 if there is one, so ours is the first segment.
+  let rest = 2
+  if (jpeg[2] === 0xff && jpeg[3] === 0xe0) rest = 4 + Buffer.from(jpeg).readUInt16BE(4)
+  return Uint8Array.from([
+    0xff,
+    0xd8,
+    ...segment(0xe0, jfif),
+    ...segment(0xee, adobe),
+    ...segment(0xf0, text),
+    ...segment(0xc8, text),
+    ...jpeg.subarray(rest),
   ])
 }

@@ -18,7 +18,7 @@ import type { ValidationIssue } from '@strutvane/framework/contracts'
 import { issue } from './errors.ts'
 import { formatOf, type ImageProbe, probeImage } from './image/probe.ts'
 import { stripMetadata } from './image/strip.ts'
-import type { CollectionSettings, ImageSettings } from './settings.ts'
+import { ANIMATION_PIXEL_BUDGET, type CollectionSettings, type ImageSettings } from './settings.ts'
 
 /** Extensions for the types we know; anything else is stored as `.bin`. */
 const EXTENSIONS: Readonly<Record<string, string>> = Object.freeze({
@@ -94,6 +94,15 @@ export function inspectFile(
   const mime = detectMime(bytes.subarray(0, SNIFF_BYTES))
   if (!mimeMatches(mime, collection.accept)) return refuse('file_type_not_allowed')
   const format = formatOf(mime)
+  // An image type the stripper can't clean (TIFF, BMP, …) would keep its GPS and camera data. With
+  // stripping on, it is accepted only when the collection names it exactly, never via image/*.
+  if (
+    format === undefined &&
+    images.stripMetadata &&
+    mime.startsWith('image/') &&
+    !collection.accept.includes(mime)
+  )
+    return refuse('file_type_not_allowed')
   if (format === undefined)
     return {
       ok: true,
@@ -102,6 +111,9 @@ export function inspectFile(
   const probe = probeImage(bytes)
   if (probe === undefined || probe.format !== format) return refuse('file_corrupt')
   if (tooLarge(probe, images))
+    return refuse('image_too_large', { max: images.maxPixels, side: images.maxDimension })
+  if (probe.frames > images.maxFrames) return refuse('too_many_frames', { max: images.maxFrames })
+  if (probe.frames * probe.width * probe.height > ANIMATION_PIXEL_BUDGET)
     return refuse('image_too_large', { max: images.maxPixels, side: images.maxDimension })
   let stored = bytes
   if (images.stripMetadata) {
@@ -134,7 +146,7 @@ export function inspectFile(
  * Is the image over the pixel or the side limit?
  *
  * @example
- * tooLarge({ format: 'png', width: 50_000, height: 50_000, animated: false }, images) // true
+ * tooLarge({ format: 'png', width: 50_000, height: 50_000, animated: false, frames: 1 }, images) // true
  */
 export function tooLarge(probe: ImageProbe, images: ImageSettings): boolean {
   return (

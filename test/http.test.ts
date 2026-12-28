@@ -456,3 +456,32 @@ describe('media API: failures', () => {
     expect((await moved.call('GET', '/api/_files', { actor: ADMIN })).status).toBe(200)
   })
 })
+
+describe('media API: review regressions', () => {
+  it('the manager list answers 403 before it looks at the query (no hint which tables exist)', async () => {
+    const fx = await mediaApp()
+    for (const query of ['', '?model=users', '?model=products', '?limit=0'])
+      expect([
+        query,
+        (await fx.json('GET', `/api/_media${query}`, { actor: OWNER })).status,
+      ]).toEqual([query, 403])
+  })
+
+  it('unsafe methods are CSRF-protected (the api group)', async () => {
+    const fx = await mediaApp()
+    const { product, item } = await seed(fx)
+    const upload = await fx.call('POST', `/api/_media/products/${product}/gallery`, {
+      actor: OWNER,
+      form: form(await image('png')),
+      csrf: true,
+    })
+    const remove = await fx.call('DELETE', `/api/_media/items/${item}`, {
+      actor: OWNER,
+      csrf: true,
+    })
+    expect([upload.status, remove.status]).toEqual([419, 419])
+    expect(
+      (await fx.call('GET', `/api/_media/items/${item}`, { actor: OWNER, csrf: true })).status,
+    ).toBe(200)
+  })
+})

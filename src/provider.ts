@@ -24,8 +24,8 @@ import { MediaError } from './errors.ts'
 import { createHandlers, type MediaHandlers } from './http/handlers.ts'
 import { type ImageDriver, loadDriver } from './image/driver.ts'
 import { MEDIA_TABLE } from './names.ts'
-import { hasTable } from './orm.ts'
-import { MediaService } from './service.ts'
+import { hasTable, mediaIsTenantScoped } from './orm.ts'
+import { MediaService, unscopedMedia } from './service.ts'
 import { CONFIG_KEY, isPlainObject, type MediaSettings, resolveSettings } from './settings.ts'
 import { MediaImageDriverToken, MediaServiceToken } from './tokens.ts'
 
@@ -155,6 +155,8 @@ export class MediaServiceProvider extends ServiceProvider {
       logger.warn('media: the media table is not in the schema', {
         hint: 'Run node strut migrate (node strut install:media-library writes its migration).',
       })
+    // Fail closed: with teams on, an unscoped media table would share every team's media.
+    else if (tenancyOn(app) && !mediaIsTenantScoped()) throw unscopedMedia()
     for (const table of Object.keys(settings.models))
       if (!hasTable(table))
         logger.warn('media: a table listed in config/media.ts is not in the schema', {

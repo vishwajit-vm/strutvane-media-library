@@ -18,6 +18,7 @@ import {
   Application,
   type AuthUser,
   DatabaseConnectionToken,
+  DEFAULT_SESSION_COOKIE,
   defineConfig,
   type Policy,
   PolicyRegistryToken,
@@ -213,15 +214,17 @@ ${tenancy ? '      t.tenant()\n' : ''}      t.string('name')
 `
 
 type Replay = Awaited<ReturnType<typeof replayInSandbox>>
-const replays = new Map<boolean, Promise<Replay>>()
+const replays = new Map<string, Promise<Replay>>()
 
-function replayFor(tenancy: boolean): Promise<Replay> {
-  let found = replays.get(tenancy)
+/** The migrations replayed: app tables for `tenancy`, the media table for `mediaTenancy`. */
+function replayFor(tenancy: boolean, mediaTenancy: boolean = tenancy): Promise<Replay> {
+  const cacheKey = `${tenancy}:${mediaTenancy}`
+  let found = replays.get(cacheKey)
   if (found === undefined) {
     found = (async () => {
       const dir = mkdtempSync(join(tmpdir(), 'media-migrations-'))
       writeFileSync(join(dir, '2026_01_01_000000_create_app_tables.ts'), APP_TABLES(tenancy))
-      writeFileSync(join(dir, MIGRATION_FILE_NAME), migrationSource(tenancy))
+      writeFileSync(join(dir, MIGRATION_FILE_NAME), migrationSource(mediaTenancy))
       try {
         // 60 s: on a loaded machine the sandbox child alone can take longer than the default 10 s.
         return await replayInSandbox(dir, { timeoutMs: 60_000 })
@@ -229,7 +232,7 @@ function replayFor(tenancy: boolean): Promise<Replay> {
         rmSync(dir, { recursive: true, force: true })
       }
     })()
-    replays.set(tenancy, found)
+    replays.set(cacheKey, found)
   }
   return found
 }
@@ -275,6 +278,17 @@ export interface MediaAppOptions {
   readonly runtimeRole?: boolean
   /** An image driver bound before boot (default: the package's own choice, sharp here). */
   readonly driver?: ImageDriver
+  /** Migrate the media table with or without a tenant column (default: like `tenancy`). */
+  readonly mediaTenancy?: boolean
+}
+
+/** Swap the ORM's schema for one whose media table has no tenant column (the app tables keep theirs). */
+export async function useUnscopedMediaSchema(): Promise<void> {
+  const replay = await replayFor(true, false)
+  registerSchema({
+    version: 1,
+    tables: Object.fromEntries(replay.state.tables.map((table) => [table.name, table])),
+  })
 }
 
 /** What {@link mediaApp} returns. */
@@ -292,6 +306,11 @@ export interface MediaApp {
       readonly body?: unknown
       readonly form?: FormData
       readonly raw?: string
+      /**
+       * Keep the CSRF check on and send a session cookie, as a browser would (the default turns
+       * the check off, as the framework's test client does).
+       */
+      readonly csrf?: boolean
     },
   ): Promise<Response>
   json(
@@ -324,7 +343,7 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
   const basePath = tempDir('media-app-')
   mkdirSync(join(basePath, 'storage', 'framework'), { recursive: true })
   mkdirSync(join(basePath, 'storage', 'logs'), { recursive: true })
-  const replay = await replayFor(tenancy)
+  const replay = await replayFor(tenancy, options.mediaTenancy ?? tenancy)
   const connection =
     engine === 'sqlite'
       ? new Connection(sqliteDriver(':memory:'))
@@ -406,19 +425,22 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
     await app.shutdown()
   })
   const call: MediaApp['call'] = (method, path, init = {}) => {
-    const { actor: who = null, body, raw, form: data } = init
+    const { actor: who = null, body, raw, form: data, csrf = false } = init
     const text = raw ?? (body === undefined ? undefined : JSON.stringify(body))
+    const cookie: Record<string, string> = csrf ? { cookie: `${DEFAULT_SESSION_COOKIE}=s1` } : {}
     const request =
       data !== undefined
-        ? new Request(`http://localhost${path}`, { method, body: data })
+        ? new Request(`http://localhost${path}`, { method, body: data, headers: cookie })
         : new Request(`http://localhost${path}`, {
             method,
-            ...(text === undefined
-              ? {}
-              : { body: text, headers: { 'content-type': 'application/json' } }),
+            headers: {
+              ...cookie,
+              ...(text === undefined ? {} : { 'content-type': 'application/json' }),
+            },
+            ...(text === undefined ? {} : { body: text }),
           })
     return app.handle(request, {
-      testing: { withoutCsrf: true, ...(who === null ? {} : { actor: who }) },
+      testing: { withoutCsrf: !csrf, ...(who === null ? {} : { actor: who }) },
     })
   }
   return {

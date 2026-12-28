@@ -12,7 +12,7 @@
  *
  * @module
  */
-import { byte, fourcc, hasAscii, Truncated, u16be, u16le, u24le, u32be } from './bytes.ts'
+import { byte, fourcc, hasAscii, Truncated, u16be, u16le, u24le, u32be, u32le } from './bytes.ts'
 import { walkGif } from './gif.ts'
 
 /** The raster formats the probe reads. */
@@ -30,7 +30,7 @@ export const FORMAT_MIME: Readonly<Record<ImageFormat, string>> = Object.freeze(
  * What the probe found.
  *
  * @example
- * const probe: ImageProbe = { format: 'png', width: 640, height: 480, animated: false }
+ * const probe: ImageProbe = { format: 'png', width: 640, height: 480, animated: false, frames: 1 }
  */
 export interface ImageProbe {
   readonly format: ImageFormat
@@ -38,6 +38,8 @@ export interface ImageProbe {
   readonly height: number
   /** More than one frame (animated GIF, animated WebP, APNG). */
   readonly animated: boolean
+  /** The frame count (APNG: as declared in `acTL`), 1 for a still image. */
+  readonly frames: number
 }
 
 /**
@@ -98,7 +100,7 @@ function jpeg(bytes: Uint8Array): ImageProbe | undefined {
     if (isSof(marker)) {
       const height = u16be(bytes, at + 3)
       const width = u16be(bytes, at + 5)
-      return { format: 'jpeg', width, height, animated: false }
+      return { format: 'jpeg', width, height, animated: false, frames: 1 }
     }
     at += length
   }
@@ -111,15 +113,15 @@ function png(bytes: Uint8Array): ImageProbe | undefined {
   if (width > 0x7fffffff || height > 0x7fffffff) return undefined
   // An APNG declares acTL before the first IDAT.
   let at = 8
-  let animated = false
+  let frames = 1
   for (let chunks = 0; chunks < 10_000; chunks++) {
     const length = u32be(bytes, at)
     const type = fourcc(bytes, at + 4)
-    if (type === 'acTL') animated = u32be(bytes, at + 8) > 1
+    if (type === 'acTL') frames = Math.max(1, u32be(bytes, at + 8))
     if (type === 'IDAT' || type === 'IEND') break
     at += 12 + length
   }
-  return { format: 'png', width, height, animated }
+  return { format: 'png', width, height, animated: frames > 1, frames }
 }
 
 function gif(bytes: Uint8Array): ImageProbe | undefined {
@@ -131,7 +133,8 @@ function gif(bytes: Uint8Array): ImageProbe | undefined {
     width = Math.max(width, frame.left + frame.width)
     height = Math.max(height, frame.top + frame.height)
   }
-  return { format: 'gif', width, height, animated: walked.frames.length > 1 }
+  const frames = walked.frames.length
+  return { format: 'gif', width, height, animated: frames > 1, frames }
 }
 
 function webp(bytes: Uint8Array): ImageProbe | undefined {
@@ -145,6 +148,7 @@ function webp(bytes: Uint8Array): ImageProbe | undefined {
       width: u16le(bytes, 26) & 0x3fff,
       height: u16le(bytes, 28) & 0x3fff,
       animated: false,
+      frames: 1,
     }
   }
   if (chunk === 'VP8L') {
@@ -155,16 +159,34 @@ function webp(bytes: Uint8Array): ImageProbe | undefined {
     const b3 = byte(bytes, 24)
     const width = 1 + (b0 | ((b1 & 0x3f) << 8))
     const height = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10))
-    return { format: 'webp', width, height, animated: false }
+    return { format: 'webp', width, height, animated: false, frames: 1 }
   }
   if (chunk === 'VP8X') {
     const flags = byte(bytes, 20)
+    const frames = (flags & 0x02) !== 0 ? webpFrames(bytes) : 1
+    if (frames === undefined) return undefined
     return {
       format: 'webp',
       width: 1 + u24le(bytes, 24),
       height: 1 + u24le(bytes, 27),
-      animated: (flags & 0x02) !== 0,
+      animated: frames > 1,
+      frames: Math.max(1, frames),
     }
   }
   return undefined
+}
+
+/** Count an animated WebP's `ANMF` chunks (bounded by the RIFF size); `undefined` when broken. */
+function webpFrames(bytes: Uint8Array): number | undefined {
+  const riffEnd = Math.min(bytes.length, 8 + u32le(bytes, 4))
+  let frames = 0
+  let at = 12
+  while (at + 8 <= riffEnd) {
+    const size = u32le(bytes, at + 4)
+    if (fourcc(bytes, at) === 'ANMF') frames++
+    const next = at + 8 + size + (size % 2)
+    if (next <= at) return undefined
+    at = next
+  }
+  return frames
 }

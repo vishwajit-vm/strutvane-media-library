@@ -154,12 +154,14 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
   return {
     browse: (ctx) =>
       serve(ctx, async (user, registry) => {
+        // Authorize first: a caller who may not browse learns nothing from the query checks
+        // (not even which tables are listed in config/media.ts).
+        if (!(await mayBrowse(registry, user))) return problem('media_forbidden')
         const query = parseBrowseQuery(ctx.query)
         if (query.model !== undefined && !Object.hasOwn(service.settings.models, query.model))
           throw new MediaError('media_invalid_query', {
             message: 'Invalid query: model must be a table listed in config/media.ts.',
           })
-        if (!(await mayBrowse(registry, user))) return problem('media_forbidden')
         const page = await service.browse({
           ...(query.model === undefined ? {} : { model: query.model }),
           ...(query.collection === undefined ? {} : { collection: query.collection }),

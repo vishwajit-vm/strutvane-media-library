@@ -42,14 +42,43 @@ export function stripMetadata(bytes: Uint8Array, format: ImageFormat): Uint8Arra
   }
 }
 
-/** Markers whose segments are image data or decoding tables (kept). */
-function keepJpegSegment(marker: number, payload: Uint8Array): boolean {
-  if (marker === 0xe0) return hasAscii(payload, 0, 'JFIF\0') // not JFXX (thumbnails)
-  if (marker === 0xe2) return hasAscii(payload, 0, 'ICC_PROFILE\0')
-  if (marker === 0xee) return hasAscii(payload, 0, 'Adobe') // colour transform flag
-  if (marker >= 0xe0 && marker <= 0xef) return false // other APPn: EXIF, XMP, IPTC, vendor data
-  if (marker === 0xfe) return false // COM
-  return true // SOFn, DHT, DQT, DRI, DAC, DNL, EXP
+/**
+ * Markers whose segments are kept whole: frame headers (SOF0–3, 5–7, 9–11, 13–15), Huffman and
+ * quantisation tables, restart interval, arithmetic conditioning and the scan header. Everything
+ * else (APPn, COM, JPGn, DNL, EXP, reserved markers) is dropped unless rebuilt below: an allowlist,
+ * so a marker nobody thought of can't carry a payload through.
+ */
+const JPEG_KEEP: ReadonlySet<number> = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf, 0xc4, 0xdb, 0xdd,
+  0xcc, 0xda,
+])
+
+/**
+ * The segment to write for a marker, or `undefined` to drop it. The JFIF and Adobe segments are
+ * rebuilt from their fixed fields only (their tails can hold a thumbnail or any payload); an ICC
+ * profile is kept whole, because dropping it shifts colours.
+ */
+function jpegSegment(
+  marker: number,
+  segment: Uint8Array,
+  payload: Uint8Array,
+): Uint8Array | undefined {
+  if (marker === 0xe0) {
+    // JFIF\0, version (2), units (1), densities (2 + 2), then a 0 × 0 thumbnail. JFXX goes.
+    if (payload.length < 14 || !hasAscii(payload, 0, 'JFIF\0')) return undefined
+    return concat([
+      Uint8Array.of(0xff, 0xe0, 0x00, 0x10),
+      slice(payload, 0, 12),
+      Uint8Array.of(0, 0),
+    ])
+  }
+  if (marker === 0xee) {
+    // Adobe, version, flags0, flags1, colour transform: 12 bytes, the transform matters for CMYK.
+    if (payload.length < 12 || !hasAscii(payload, 0, 'Adobe')) return undefined
+    return concat([Uint8Array.of(0xff, 0xee, 0x00, 0x0e), slice(payload, 0, 12)])
+  }
+  if (marker === 0xe2) return hasAscii(payload, 0, 'ICC_PROFILE\0') ? segment : undefined
+  return JPEG_KEEP.has(marker) ? segment : undefined
 }
 
 function stripJpeg(bytes: Uint8Array): Uint8Array | undefined {
@@ -100,7 +129,8 @@ function stripJpeg(bytes: Uint8Array): Uint8Array | undefined {
     const end = at + 2 + length
     const payload = slice(bytes, at + 4, end)
     if (marker === 0xe1 && orientation === undefined) orientation = exifOrientation(payload)
-    if (keepJpegSegment(marker, payload)) out.push(bytes.subarray(at, end))
+    const kept = jpegSegment(marker, bytes.subarray(at, end), payload)
+    if (kept !== undefined) out.push(kept)
     at = end
     if (marker === 0xda) inScan = true
   }
@@ -177,7 +207,11 @@ function stripWebp(bytes: Uint8Array): Uint8Array | undefined {
       const chunk = Uint8Array.from(bytes.subarray(at, end))
       // VP8X flags: clear EXIF (0x08) and XMP (0x04), whose chunks are gone.
       if (type === 'VP8X' && chunk.length > 8) chunk[8] = byte(chunk, 8) & ~0x0c
-      out.push(chunk)
+      if (type === 'ANMF') {
+        const frame = stripAnimationFrame(chunk)
+        if (frame === undefined) return undefined
+        out.push(frame)
+      } else out.push(chunk)
     }
     at = end
   }
@@ -189,4 +223,28 @@ function stripWebp(bytes: Uint8Array): Uint8Array | undefined {
   header.set([size & 0xff, (size >> 8) & 0xff, (size >> 16) & 0xff, (size >>> 24) & 0xff], 4)
   header.set(bytes.subarray(8, 12), 8)
   return concat([header, body])
+}
+
+/** Sub-chunks an animation frame keeps: its image data and alpha, nothing else. */
+const ANMF_KEEP: ReadonlySet<string> = new Set(['ALPH', 'VP8 ', 'VP8L'])
+
+/** Rebuild an `ANMF` chunk with its 16-byte frame header and image sub-chunks only. */
+function stripAnimationFrame(chunk: Uint8Array): Uint8Array | undefined {
+  const end = 8 + u32le(chunk, 4)
+  if (end > chunk.length || end < 24) return undefined
+  const parts: Uint8Array[] = [slice(chunk, 8, 24)]
+  let at = 24
+  while (at < end) {
+    const type = fourcc(chunk, at)
+    const size = u32le(chunk, at + 4)
+    const next = at + 8 + size + (size % 2)
+    if (next > end) return undefined
+    if (ANMF_KEEP.has(type)) parts.push(chunk.subarray(at, next))
+    at = next
+  }
+  const body = concat(parts)
+  const header = Uint8Array.of(0x41, 0x4e, 0x4d, 0x46, 0, 0, 0, 0)
+  const size = body.length
+  header.set([size & 0xff, (size >> 8) & 0xff, (size >> 16) & 0xff, (size >>> 24) & 0xff], 4)
+  return concat([header, body, size % 2 === 1 ? new Uint8Array(1) : new Uint8Array(0)])
 }

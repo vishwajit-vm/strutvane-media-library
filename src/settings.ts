@@ -35,6 +35,12 @@ export const MAX_FILE_SIZE: number = 50 * 1024 * 1024
 export const DEFAULT_MAX_PIXELS = 40_000_000
 export const DEFAULT_MAX_DIMENSION = 12_000
 
+/** The default frame limit of an animated image. */
+export const DEFAULT_MAX_FRAMES = 300
+
+/** The most pixels all frames of an animation may hold together (frames × width × height). */
+export const ANIMATION_PIXEL_BUDGET = 1_000_000_000
+
 /** Signed link lifetimes: default, shortest and longest (seconds). */
 export const DEFAULT_URL_TTL = 300
 export const MIN_URL_TTL = 30
@@ -106,7 +112,7 @@ export interface MediaModelSettings {
  * Image handling, resolved.
  *
  * @example
- * const images: ImageSettings = { driver: 'auto', stripMetadata: true, maxPixels: 40_000_000, maxDimension: 12_000 }
+ * const images: ImageSettings = { driver: 'auto', stripMetadata: true, maxPixels: 40_000_000, maxDimension: 12_000, maxFrames: 300 }
  */
 export interface ImageSettings {
   /** `auto` uses sharp when it is installed, else the pure-JS driver. */
@@ -114,6 +120,11 @@ export interface ImageSettings {
   readonly stripMetadata: boolean
   readonly maxPixels: number
   readonly maxDimension: number
+  /**
+   * The most frames an animated image may have. Animations are served inline, so every viewer's
+   * browser decodes all of them (the server only ever decodes the first).
+   */
+  readonly maxFrames: number
 }
 
 /**
@@ -156,7 +167,7 @@ const COLLECTION_KEYS = [
   'responsive',
 ] as const
 const CONVERSION_KEYS = ['width', 'height', 'fit', 'format', 'quality'] as const
-const IMAGE_KEYS = ['driver', 'stripMetadata', 'maxPixels', 'maxDimension'] as const
+const IMAGE_KEYS = ['driver', 'stripMetadata', 'maxPixels', 'maxDimension', 'maxFrames'] as const
 const QUEUE_KEYS = ['connection', 'queue'] as const
 const MIME_PATTERN = /^(?:\*\/\*|[a-z]+\/(?:\*|[a-z0-9][a-z0-9.+-]{0,99}))$/
 const QUEUE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/
@@ -367,6 +378,7 @@ function imagesOf(input: unknown): ImageSettings {
       65_535,
       DEFAULT_MAX_DIMENSION,
     ),
+    maxFrames: whole(raw['maxFrames'], 'images.maxFrames', 1, 10_000, DEFAULT_MAX_FRAMES),
   })
 }
 
