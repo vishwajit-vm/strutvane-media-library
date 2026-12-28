@@ -5,6 +5,8 @@
  */
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { type StorageManager, StorageManagerToken } from '@strutvane/framework'
+import type { StorageDisk } from '@strutvane/framework/contracts'
 import { sql } from '@strutvane/framework/database'
 import sharp from 'sharp'
 import { describe, expect, it } from 'vitest'
@@ -499,5 +501,85 @@ describe('links', () => {
     )
     const srcset = await fx.as(undefined, (s) => s.srcset(found))
     expect(srcset).toMatch(/responsive-16\?[^ ]+ 16w, \S+responsive-32\?[^ ]+ 32w$/)
+  })
+})
+
+describe('disk failures', () => {
+  /** Wrap the app's storage so `put` or `delete` fail on demand (a full disk, a lost share). */
+  function failing(fx: MediaApp, fail: { put: boolean; delete: boolean }): void {
+    const real: StorageManager = fx.app.make(StorageManagerToken)
+    const wrap = (disk: StorageDisk): StorageDisk =>
+      new Proxy(disk, {
+        get(target, prop, receiver) {
+          if (prop === 'put' && fail.put) return () => Promise.reject(new Error('EIO /secret/path'))
+          if (prop === 'delete' && fail.delete)
+            return () => Promise.reject(new Error('EIO /secret/path'))
+          const value: unknown = Reflect.get(target, prop, receiver)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    const manager = new Proxy(real, {
+      get(target, prop, receiver) {
+        const value: unknown = Reflect.get(target, prop, receiver)
+        if (typeof value !== 'function') return value
+        if (prop === 'disk' || prop === 'forTenant' || prop === 'defaultDisk')
+          return (...args: unknown[]) => wrap(value.apply(target, args) as StorageDisk)
+        return value.bind(target)
+      },
+    })
+    fx.app.container.value(StorageManagerToken, manager)
+  }
+
+  it('a failing write answers media_unavailable, logs no path, and leaves a pending row for clean', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    failing(fx, { put: true, delete: false })
+    expect(
+      await code(
+        fx.as(undefined, async (s) =>
+          s.add({ table: 'products', id }, 'gallery', { bytes: await image('png') }),
+        ),
+      ),
+    ).toBe('media_unavailable')
+    expect(JSON.stringify(fx.logger.entries)).not.toContain('/secret/path')
+    expect(await fx.as(undefined, (s) => s.list({ table: 'products', id }))).toEqual([])
+    const [row] = await fx.raw(sql`SELECT status FROM media`)
+    expect(row?.['status']).toBe('pending')
+  })
+
+  it('a failing delete keeps the row hidden as deleting, and clean finishes it later', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const item = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('png') }),
+    )
+    const switches = { put: false, delete: true }
+    failing(fx, switches)
+    expect(await code(fx.as(undefined, (s) => s.delete(item.id)))).toBe('media_unavailable')
+    expect(await fx.as(undefined, (s) => s.find(item.id))).toBeUndefined()
+    expect(
+      (await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: false }))).failed,
+    ).toBe(1)
+    switches.delete = false
+    expect(
+      await fx.as(undefined, (s) => s.clean({ olderThanMinutes: 60, dryRun: false })),
+    ).toMatchObject({ deleting: 1, failed: 0 })
+    expect(files(fx)).toEqual([])
+  })
+
+  it('a hand-edited row can not point a delete at another file', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const victim = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'gallery', { bytes: await image('png', 10, 10) }),
+    )
+    const item = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('png', 10, 10) }),
+    )
+    await fx.raw(
+      sql`UPDATE media SET storage_key = ${`media/${victim.id}/original.png`} WHERE uuid = ${item.id}`,
+    )
+    await fx.as(undefined, (s) => s.delete(item.id))
+    expect(files(fx)).toContain(`${victim.id}/original.png`)
   })
 })

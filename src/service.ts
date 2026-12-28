@@ -818,15 +818,17 @@ export class MediaService {
     if (row['status'] !== 'deleting') await this.#guard(() => set(row, { status: 'deleting' }))
     const disk = this.#disk()
     const uuid = String(row['uuid'])
-    const keys = [String(row['storage_key'])]
+    // Derived like every other key (never read from the row): the original's extension follows
+    // the stored type, so a hand-edited storage_key can't point the delete at another file.
+    const keys = [keyFor(uuid, ORIGINAL, extensionFor(String(row['mime_type'])))]
     for (const [name, record] of Object.entries(readConversions(row['conversions']))) {
       const spec = this.#spec(name)
       if (spec !== undefined && record.state === 'done')
         keys.push(keyFor(uuid, name, spec.format === 'jpeg' ? 'jpg' : spec.format))
     }
     try {
-      for (const key of keys) {
-        if (!key.startsWith(`media/${uuid}/`)) continue // never a key outside the item's folder
+      // A uuid that isn't one (a hand-edited row) never names a path: its files are left alone.
+      for (const key of MEDIA_UUID.test(uuid) ? keys : []) {
         await disk.delete(key).catch((error: unknown) => {
           if (!(error instanceof FileNotFoundError)) throw error
         })

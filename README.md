@@ -110,7 +110,7 @@ Mounted in the `api` group (CSRF on unsafe methods, rate limiting). Problems are
 
 - Types come from the bytes (`detectMime`); wildcards like `image/*` never match active content such as SVG. Allow `image/svg+xml` explicitly only if you need it; it is stored as uploaded and always served as an attachment.
 - Image sizes are read from the headers before anything is decoded: a file declaring more than `maxPixels` pixels or a side over `maxDimension` is refused (`image_too_large`), and sharp decodes with the same pixel limit, one frame only and a timeout.
-- Client file names are reduced to a safe base name; storage keys are always `media/<uuid>/<variant>.<ext>` and never read from the request or the database.
+- Client file names are reduced to a safe base name; storage keys are always derived as `media/<uuid>/<variant>.<ext>`, never taken from the request or read back from the database.
 - Use a private disk. Media is reachable only through a policy check or a signed link.
 
 Threat model and residual risks: RFC-0033 §12.
