@@ -18,7 +18,7 @@
  * @module
  */
 import { realpathSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { StorageManager } from '@strutvane/framework'
 import { isPlainObject } from './settings.ts'
 
@@ -99,19 +99,31 @@ function linksOf(
   return typeof root === 'string' && root !== '' ? { 'public/storage': root } : DEFAULT_LINKS
 }
 
-/** A path with symbolic links resolved where it exists (as is where it doesn't yet). */
+/**
+ * A path with every symbolic link and junction resolved, even when its last folders don't exist
+ * yet: the nearest existing ancestor is resolved and the missing part added back. (A disk folder
+ * created on first write under a linked parent must be judged where it will really be.)
+ */
 function canonical(path: string): string {
-  const absolute = resolve(path)
-  try {
-    return realpathSync.native(absolute)
-  } catch {
-    return absolute
+  let existing = resolve(path)
+  const missing: string[] = []
+  for (;;) {
+    try {
+      return join(realpathSync.native(existing), ...missing.reverse())
+    } catch {
+      const parent = dirname(existing)
+      if (parent === existing) return resolve(path)
+      missing.push(basename(existing))
+      existing = parent
+    }
   }
 }
 
-/** Is `inner` the folder `outer` or inside it (case-insensitive off Linux)? */
+/**
+ * Is `inner` the folder `outer` or inside it? Compared without case on every platform: a Linux
+ * container over a case-insensitive bind mount would otherwise judge `Public/uploads` private.
+ */
 function within(inner: string, outer: string): boolean {
-  const fold = (path: string) => (process.platform === 'linux' ? path : path.toLowerCase())
-  const rel = relative(fold(outer), fold(inner))
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  const rel = relative(outer.toLowerCase(), inner.toLowerCase())
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }

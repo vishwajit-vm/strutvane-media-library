@@ -24,10 +24,10 @@ import {
 import type { Logger, StorageDisk, ValidationIssue } from '@strutvane/framework/contracts'
 import { currentTenant } from '@strutvane/framework/database'
 import { describe, invalid, issue, isTenantRequired, MediaError } from './errors.ts'
-import type { ImageDriver } from './image/driver.ts'
+import { type ImageDriver, OneAtATime } from './image/driver.ts'
 import { formatOf } from './image/probe.ts'
 import { checkType, extensionFor, type InspectedFile, inspectFile, SNIFF_BYTES } from './inspect.ts'
-import { canonicalKey, keyOf, typedKey } from './keys.ts'
+import { canonicalKey, lookupKey, typedKey } from './keys.ts'
 import { MEDIA_UUID, ORIGINAL, RESPONSIVE_PREFIX } from './names.ts'
 import {
   type ModelClassLike,
@@ -46,7 +46,7 @@ import {
   type MediaSettings,
   MIN_URL_TTL,
 } from './settings.ts'
-import { meter, readCapped, splitHead, TooLarge } from './streams.ts'
+import { causedBy, meter, readCapped, SourceFailed, splitHead, TooLarge } from './streams.ts'
 import { hasHiddenCharacters } from './text.ts'
 import {
   type ConversionRecord,
@@ -81,7 +81,13 @@ const MAX_WALK_PAGES = 200
 const WALK_PAGE = 500
 
 /** A key under `media/` as the disk lists it: the item's uuid and the file's name. */
-const MEDIA_FILE = /(?:^|\/)media\/([0-9a-f-]{36})\/([^/]+)$/
+const MEDIA_FILE = /^media\/([0-9a-f-]{36})\/([^/]+)$/
+
+/**
+ * The youngest a file may be for `media:clean --files` to remove it, whatever `--older-than`
+ * says: an upload inside a caller's open transaction has files but no visible row yet.
+ */
+const FILES_MIN_AGE_MS = 60 * 60_000
 
 /** The share of a conversion job's 300 s timeout spent before the rest is marked failed. */
 export const CONVERSION_BUDGET_MS = 240_000
@@ -245,6 +251,7 @@ export interface MediaServiceDeps {
 export class MediaService {
   readonly settings: MediaSettings
   readonly #deps: MediaServiceDeps
+  readonly #lane = new OneAtATime()
 
   constructor(deps: MediaServiceDeps) {
     this.settings = deps.settings
@@ -313,7 +320,8 @@ export class MediaService {
     this.owner(table)
     const source = await this.#guard(() => this.#deps.owners.source(table))
     if (source === undefined) return { status: 'refused' }
-    const value = keyOf(key)
+    const primary = primaryKeyOf(source.model)
+    const value = lookupKey(key, primary.kind)
     if (value === undefined) return { status: 'missing' }
     let row: MutableRow | undefined
     try {
@@ -324,7 +332,7 @@ export class MediaService {
       throw this.#failure(error)
     }
     if (row === undefined) return { status: 'missing' }
-    const canonical = canonicalKey(row[primaryKeyOf(source.model).name])
+    const canonical = canonicalKey(row[primary.name], primary.kind)
     if (canonical === undefined) return { status: 'missing' }
     return { status: 'found', row, key: canonical, source }
   }
@@ -489,7 +497,17 @@ export class MediaService {
         : inspected
     }
     if ('bytes' in file) return buffered(file.bytes)
-    const { head, body } = await splitHead(file.stream, SNIFF_BYTES)
+    const incomplete = {
+      ok: false as const,
+      issues: [issue(['file'], 'file_corrupt', {}, 'file')],
+    }
+    let split: Awaited<ReturnType<typeof splitHead>>
+    try {
+      split = await splitHead(file.stream, SNIFF_BYTES)
+    } catch {
+      return incomplete
+    }
+    const { head, body } = split
     const type = checkType(head, collection, images)
     if (!type.ok || type.format === undefined) {
       if (type.ok)
@@ -508,7 +526,8 @@ export class MediaService {
           ok: false,
           issues: [issue(['file'], 'file_too_large', { max: collection.maxSize }, 'file')],
         }
-      throw error
+      // The sender went away mid-file: nothing was stored.
+      return incomplete
     }
   }
 
@@ -564,9 +583,16 @@ export class MediaService {
       await disk.put(key, metered.stream, options)
       return metered.result()
     } catch (error) {
-      if (!isTooLarge(error)) return this.#writeFailed(error)
+      const tooLarge = causedBy(error, TooLarge)
+      if (!tooLarge && !causedBy(error, SourceFailed)) return this.#writeFailed(error)
+      // The sender's fault (too much, or gone mid-file): the row and partial file go at once.
       await this.#remove(row).catch(() => undefined)
-      throw invalid([issue(['file'], 'file_too_large', { max }, 'file')])
+      this.#log().debug('media: an upload stream ended early or was too large')
+      throw invalid([
+        tooLarge
+          ? issue(['file'], 'file_too_large', { max }, 'file')
+          : issue(['file'], 'file_corrupt', {}, 'file'),
+      ])
     }
   }
 
@@ -585,12 +611,12 @@ export class MediaService {
   async list(owner: MediaOwner, collectionName?: string): Promise<MediaItem[]> {
     if (collectionName === undefined) this.owner(owner.table)
     else this.collection(owner.table, collectionName)
-    const key = keyOf(owner.id)
+    const key = this.#storedKey(owner)
     if (key === undefined) return []
     let query = mediaModel()
       .query()
       .where('model_type', owner.table)
-      .where('model_id', String(key))
+      .where('model_id', key)
       .where('status', 'ready')
     if (collectionName !== undefined) query = query.where('collection', collectionName)
     const rows = await this.#guard(() =>
@@ -704,9 +730,9 @@ export class MediaService {
   async clear(owner: MediaOwner, collectionName?: string): Promise<number> {
     if (collectionName === undefined) this.owner(owner.table)
     else this.collection(owner.table, collectionName)
-    const key = keyOf(owner.id)
+    const key = this.#storedKey(owner)
     if (key === undefined) return 0
-    let query = mediaModel().query().where('model_type', owner.table).where('model_id', String(key))
+    let query = mediaModel().query().where('model_type', owner.table).where('model_id', key)
     if (collectionName !== undefined) query = query.where('collection', collectionName)
     const rows = await this.#guard(() => query.get())
     for (const row of rows) await this.#remove(row)
@@ -790,7 +816,13 @@ export class MediaService {
    * @example
    * await media().convert(photo.id)
    */
-  async convert(uuid: string, signal?: AbortSignal): Promise<void> {
+  convert(uuid: string, signal?: AbortSignal): Promise<void> {
+    // One item at a time per process, whoever asks: two 40 MP decodes never share its memory.
+    return this.#lane.run(() => this.#convert(uuid, signal), signal)
+  }
+
+  async #convert(uuid: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const row = await this.#row(uuid)
     if (row === undefined) return
     const item = itemOf(row)
@@ -997,17 +1029,30 @@ export class MediaService {
             : await this.#guard(() =>
                 query.whereIn(primary.name, [...new Set(typed.values())]).get(),
               )
-        const alive = new Set(found.map((record) => canonicalKey(record[primary.name])))
+        const alive = new Set(
+          found.map((record) => canonicalKey(record[primary.name], primary.kind)),
+        )
+        // Fail closed: a record whose key can't be read back proves nothing; sweep no one.
+        if (alive.has(undefined)) {
+          if (rows.length < CLEAN_BATCH) break
+          continue
+        }
         for (const row of rows) {
           const stored = String(row['model_id'])
-          if (!typed.has(stored) || alive.has(canonicalKey(stored))) continue
+          if (!typed.has(stored) || alive.has(canonicalKey(stored, primary.kind))) continue
           orphans++
           await sweep(row)
         }
         if (rows.length < CLEAN_BATCH) break
       }
     }
-    const files = options.files === true ? await this.#sweepFiles(cutoff, options.dryRun) : 0
+    const files =
+      options.files === true
+        ? await this.#sweepFiles(
+            Math.min(cutoff, this.#deps.now() - FILES_MIN_AGE_MS),
+            options.dryRun,
+          )
+        : 0
     return { pending, deleting, orphans, files, failed }
   }
 
@@ -1137,6 +1182,21 @@ export class MediaService {
    * after its file was written (still `pending`) or made under an older config leaves no file.
    */
   async #remove(row: MutableRow): Promise<void> {
+    const connection = mediaModel().connection()
+    if (!connection.inTransaction()) return this.#purge(row)
+    // Inside the caller's transaction: hide the item now (a rollback brings it back, files and
+    // all) and delete its files and row only once that transaction has committed.
+    if (row['status'] !== 'deleting') await this.#guard(() => set(row, { status: 'deleting' }))
+    await connection.afterCommit(async () => {
+      await this.#purge(row).catch((error: unknown) => {
+        // The row stays deleting (hidden); media:clean finishes it.
+        this.#log().warn('media: deleting an item after commit failed', describe(error))
+      })
+    })
+  }
+
+  /** Delete an item's files, then its row (claimed first by its `deleting` status). */
+  async #purge(row: MutableRow): Promise<void> {
     if (row['status'] !== 'deleting') await this.#guard(() => set(row, { status: 'deleting' }))
     const disk = this.#disk()
     const uuid = String(row['uuid'])
@@ -1249,6 +1309,12 @@ export class MediaService {
     return row !== undefined && row['status'] === 'ready' ? row : undefined
   }
 
+  /** The `model_id` an owner's media is stored under (the key canonical for its table's type). */
+  #storedKey(owner: MediaOwner): string | undefined {
+    const kind = primaryKeyOf(rowModel(owner.table)).kind
+    return canonicalKey(lookupKey(owner.id, kind), kind)
+  }
+
   #tenant(): string | undefined {
     if (!this.#deps.tenancy) return undefined
     const tenant = currentTenant()
@@ -1332,16 +1398,6 @@ type Incoming =
 /** Let go of a stream that won't be written (a refused upload): the source stops reading. */
 async function discard(incoming: Incoming): Promise<void> {
   if (incoming.kind === 'stream') await incoming.body.cancel().catch(() => undefined)
-}
-
-/** Did a write fail because the stream went over its limit (however the disk wrapped it)? */
-function isTooLarge(error: unknown): boolean {
-  let current: unknown = error
-  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
-    if (current instanceof TooLarge) return true
-    current = current.cause
-  }
-  return false
 }
 
 export { keyOf } from './keys.ts'

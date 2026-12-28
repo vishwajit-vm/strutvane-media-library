@@ -5,7 +5,8 @@
  * sharp loader and the link lifetime cap.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Policy, type StorageManager, StorageManagerToken } from '@strutvane/framework'
 import type { StorageDisk } from '@strutvane/framework/contracts'
@@ -13,9 +14,9 @@ import { Model, sql } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import { diskIsPrivate } from '../src/disks.ts'
 import { MediaError } from '../src/errors.ts'
-import { loadDriver, OneAtATime, pureDriver } from '../src/image/driver.ts'
+import { type ImageDriver, loadDriver, OneAtATime, pureDriver } from '../src/image/driver.ts'
 import { isIsoMedia } from '../src/inspect.ts'
-import { canonicalKey, keyOf, typedKey } from '../src/keys.ts'
+import { canonicalKey, keyOf, lookupKey, typedKey } from '../src/keys.ts'
 import { type ModelClassLike, mediaModel } from '../src/orm.ts'
 import { type CatalogLike, catalogOf, Owners } from '../src/owners.ts'
 import { resolveSettings } from '../src/settings.ts'
@@ -221,7 +222,7 @@ describe('record sources (RFC-0033 §4, §17 item 1)', () => {
       settings: resolveSettings({
         models: {
           products: { collections: { gallery: {} } },
-          documents: { plainRows: true, collections: { files: {} } },
+          documents: { model: 'Document', plainRows: true, collections: { files: {} } },
         },
       }),
       policies: () =>
@@ -723,5 +724,185 @@ describe('link lifetimes and the manager-list index (§7, §8, §17 item 9)', ()
     expect(migrationSource(false)).toContain(
       "t.index(['model_type', 'collection', 'created_at', 'id'])",
     )
+  })
+})
+
+describe('security review regressions (RFC-0033 §17 delta)', () => {
+  it('a disk folder under a linked parent that doesn’t exist yet is judged where it will be', () => {
+    const base = mkdtempSync(join(tmpdir(), 'media-disk-'))
+    try {
+      mkdirSync(join(base, 'public', 'files'), { recursive: true })
+      mkdirSync(join(base, 'storage'), { recursive: true })
+      symlinkSync(join(base, 'public', 'files'), join(base, 'storage', 'app'), 'junction')
+      const storage = {} as StorageManager
+      expect(diskIsPrivate(storage, 'local', { basePath: base, filesystems: undefined })).toBe(
+        false,
+      )
+      const disks = (root: string) => ({
+        basePath: base,
+        filesystems: { disks: { media: { driver: 'local', root } } },
+      })
+      // Case never hides a served folder, and a folder named `..media` inside public/ is inside.
+      expect(diskIsPrivate(storage, 'media', disks('Public/uploads'))).toBe(false)
+      expect(diskIsPrivate(storage, 'media', disks('public/..media'))).toBe(false)
+      expect(diskIsPrivate(storage, 'media', disks('storage/private-media'))).toBe(true)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('every conversion goes through one lane, and a cancelled wait never starts', async () => {
+    let running = 0
+    let most = 0
+    const driver: ImageDriver = {
+      name: 'slow',
+      resizes: true,
+      async convert(bytes) {
+        running++
+        most = Math.max(most, running)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        running--
+        return { bytes, mime: 'image/webp', width: 8, height: 8 }
+      },
+    }
+    const fx = await mediaApp({ driver, settings: { ...DEFAULT_SETTINGS, queue: false } })
+    const id = await product(fx)
+    await Promise.all(
+      [1, 2, 3].map(async () =>
+        fx.as(undefined, async (s) =>
+          s.add({ table: 'products', id }, 'gallery', { bytes: await image('png', 64, 64) }),
+        ),
+      ),
+    )
+    expect(most).toBe(1)
+    const lane = new OneAtATime()
+    let release: () => void = () => undefined
+    const blocker = lane.run(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+        }),
+    )
+    const controller = new AbortController()
+    let started = false
+    const waiting = lane.run(async () => {
+      started = true
+    }, controller.signal)
+    controller.abort(new Error('job timed out'))
+    await expect(waiting).rejects.toThrow(/job timed out/)
+    release()
+    await blocker
+    await lane.run(async () => undefined)
+    expect(started).toBe(false)
+    const aborted = AbortSignal.abort(new Error('already'))
+    await expect(lane.run(async () => 'x', aborted)).rejects.toThrow(/already/)
+  })
+
+  it('an upload stream that fails midway is a client error and leaves nothing behind', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const failingAfter = (bytes: Uint8Array) => {
+      let sent = false
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true
+            controller.enqueue(bytes)
+          } else controller.error(new Error('client went away'))
+        },
+      })
+    }
+    const pdf = new Uint8Array(5000)
+    pdf.set(PDF)
+    const add = (collection: string, stream: ReadableStream<Uint8Array>) =>
+      fx.as(undefined, (s) => s.add({ table: 'products', id }, collection, { stream }))
+    expect(await code(add('anything', failingAfter(pdf)))).toBe(
+      'media_validation_failed:file_corrupt',
+    )
+    expect(await code(add('gallery', failingAfter((await image('png', 8, 8)).slice(0, 20))))).toBe(
+      'media_validation_failed:file_corrupt',
+    )
+    const dead = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new Error('gone')
+      },
+    })
+    expect(await code(add('anything', dead))).toBe('media_validation_failed:file_corrupt')
+    expect(await fx.raw(sql`SELECT uuid FROM media`)).toEqual([])
+    expect(mediaFiles(fx)).toEqual([])
+    expect(fx.logger.messages('warn')).not.toContain('media: storing a file failed')
+  })
+
+  it('media:clean --files never takes files younger than an hour, nor nested keys', async () => {
+    const fx = await mediaApp()
+    const disk = fx.app.make(StorageManagerToken).disk('local')
+    const stray = '0c5f0b9e-1d2a-4c3b-8e4f-a1b2c3d4e5f6'
+    await disk.put(`media/${stray}/original.png`, 'x')
+    await disk.put(`media/${stray}/x/media/1c5f0b9e-1d2a-4c3b-8e4f-a1b2c3d4e5f6/f.png`, 'x')
+    let run = runCommand(fx, 'media:clean', { files: true, 'older-than': '0' })
+    expect((await run.result).data['files']).toBe(0)
+    fx.clock.advance(61 * 60_000)
+    run = runCommand(fx, 'media:clean', { files: true, 'older-than': '0' })
+    expect((await run.result).data['files']).toBe(1)
+    expect(mediaFiles(fx)).toEqual([`${stray}/x/media/1c5f0b9e-1d2a-4c3b-8e4f-a1b2c3d4e5f6/f.png`])
+  })
+
+  it('deletes inside a caller’s transaction wait for its commit; a rollback keeps the item', async () => {
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const item = await fx.as(undefined, (s) =>
+      s.add({ table: 'products', id }, 'manuals', { bytes: PDF }),
+    )
+    await expect(
+      fx.as(undefined, (s) =>
+        mediaModel().transaction(async () => {
+          await s.delete(item.id)
+          throw new Error('undo')
+        }),
+      ),
+    ).rejects.toThrow(/undo/)
+    expect(await fx.as(undefined, (s) => s.find(item.id))).toBeDefined()
+    expect(mediaFiles(fx)).toEqual([`${item.id}/original.pdf`])
+    // A single-file replacement inside a rolled-back transaction keeps the old file too.
+    const first = await fx.as(undefined, async (s) =>
+      s.add({ table: 'products', id }, 'avatar', { bytes: await image('png', 8, 8) }),
+    )
+    await expect(
+      fx.as(undefined, (s) =>
+        mediaModel().transaction(async () => {
+          await s.add({ table: 'products', id }, 'avatar', { bytes: await image('png', 9, 9) })
+          throw new Error('undo')
+        }),
+      ),
+    ).rejects.toThrow(/undo/)
+    expect(await fx.as(undefined, (s) => s.find(first.id))).toBeDefined()
+    expect(mediaFiles(fx)).toContain(`${first.id}/original.png`)
+    await fx.as(undefined, (s) => mediaModel().transaction(() => s.delete(item.id)))
+    expect(await fx.as(undefined, (s) => s.find(item.id))).toBeUndefined()
+    expect(mediaFiles(fx)).not.toContain(`${item.id}/original.pdf`)
+  })
+
+  it('plainRows needs an explicit model, so no guessed policy guards a table', () => {
+    expect(() =>
+      resolveSettings({ models: { invoices: { plainRows: true, collections: { scans: {} } } } }),
+    ).toThrow(/models\.invoices\.model must be given with plainRows: true/)
+  })
+
+  it('text keys keep their exact text, and an item whose record key differs is 404', async () => {
+    expect(canonicalKey('007', 'string')).toBe('007')
+    expect(lookupKey('007', 'string')).toBe('007')
+    expect(lookupKey('5F0C0B9E-1D2A-4C3B-8E4F-A1B2C3D4E5F6', 'uuid')).toBe(
+      '5f0c0b9e-1d2a-4c3b-8e4f-a1b2c3d4e5f6',
+    )
+    expect(lookupKey('x y', 'string')).toBeUndefined()
+    expect(lookupKey('007', 'id')).toBe(7)
+    const fx = await mediaApp()
+    const id = await product(fx)
+    const item = await fx.as(undefined, (s) =>
+      s.add({ table: 'products', id }, 'manuals', { bytes: PDF }),
+    )
+    await fx.raw(sql`UPDATE media SET model_id = ${`0${id}`} WHERE uuid = ${item.id}`)
+    const res = await fx.json('GET', `/api/_media/items/${item.id}`, { actor: OWNER })
+    expect(res.status).toBe(404)
   })
 })

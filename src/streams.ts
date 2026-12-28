@@ -126,24 +126,37 @@ export function meter(
   max: number,
 ): { readonly stream: ReadableStream<Uint8Array>; result(): MeterResult } {
   const hash = createHash('sha256')
+  const reader = stream.getReader()
   let size = 0
   let digest: string | undefined
-  const counted = stream.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        size += chunk.length
-        if (size > max) {
-          controller.error(new TooLarge('too large'))
-          return
-        }
-        hash.update(chunk)
-        controller.enqueue(chunk)
-      },
-      flush() {
+  const counted = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let next: Awaited<ReturnType<typeof reader.read>>
+      try {
+        next = await reader.read()
+      } catch (error) {
+        // The sender went away (an aborted upload): not the disk's fault, and not a server error.
+        controller.error(new SourceFailed('the source stream failed', { cause: error }))
+        return
+      }
+      if (next.done) {
         digest = hash.digest('hex')
-      },
-    }),
-  )
+        controller.close()
+        return
+      }
+      size += next.value.length
+      if (size > max) {
+        await reader.cancel().catch(() => undefined)
+        controller.error(new TooLarge('too large'))
+        return
+      }
+      hash.update(next.value)
+      controller.enqueue(next.value)
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => undefined)
+    },
+  })
   return {
     stream: counted,
     result() {
@@ -151,4 +164,24 @@ export function meter(
       return { size, sha256: digest }
     },
   }
+}
+
+/** The stream a file was read from failed (the sender disconnected), as opposed to the disk. */
+export class SourceFailed extends Error {
+  override readonly name = 'SourceFailed'
+}
+
+/**
+ * Is `error`, or one of its causes, an instance of `type` (however a disk wrapped it)?
+ *
+ * @example
+ * causedBy(error, TooLarge)
+ */
+export function causedBy(error: unknown, type: abstract new (...args: never[]) => Error): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof type) return true
+    current = (current as Error).cause
+  }
+  return false
 }

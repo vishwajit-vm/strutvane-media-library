@@ -142,6 +142,9 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
     const item = isMediaId(id) ? await service.find(id) : undefined
     if (item === undefined) throw new MediaError('media_not_found')
     const record = await visibleRecord(item.model, item.record, user)
+    // The record found must be the one the item belongs to (never a neighbour an engine's loose
+    // comparison matched), or it is the same 404.
+    if (record.key !== item.record) throw new MediaError('media_not_found')
     return { item, ...record }
   }
 

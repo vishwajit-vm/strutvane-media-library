@@ -18,7 +18,8 @@
 - **Conversions** (`thumb: { width: 200, height: 200, fit: 'cover' }`) and **responsive widths** (`[320, 640, 960]`) made on the framework queue after the upload commits. With `sharp` installed they are WebP/JPEG/PNG files; without it they are recorded as `skipped` and the original is served.
 - A JSON API under `/api/_media`: upload, list, reorder, rename, delete, download, signed links, and a manager list. Every record route asks the record's own policy. Deny by default.
 - **Signed temporary links** (`temporaryUrl()`, `srcset()`) for `<img>` tags, served without a session but only for the item, the variant and the team they were signed for.
-- `media:clean`: removes unfinished uploads, finishes interrupted deletions and removes media whose record is gone.
+- `media:clean`: removes unfinished uploads, finishes interrupted deletions and removes media whose record is gone. `--files` also removes item folders on the disk that no row knows (only files older than an hour).
+- Large files that aren't raster images (PDFs, videos) are **streamed** to the disk while they are counted and hashed; only images, which are probed and stripped, are read into memory.
 
 ### How it relates to `@strutvane/files`
 
@@ -41,7 +42,8 @@ export default defineConfig((env) => ({
   disk: env.string('MEDIA_DISK', 'local'),         // a PRIVATE disk from config/filesystems.ts
   queue: { queue: env.string('MEDIA_QUEUE', 'default') }, // or false: convert inside the upload request
   maxFileSize: '10MB',                             // the cap for any collection (at most 50MB)
-  urlTtlSeconds: 300,                              // signed links: 30 s to 7 days
+  urlTtlSeconds: 300,                              // the default signed link lifetime
+  urlTtlMaxSeconds: 86_400,                        // the longest link app code may ask for (at most 7 days)
   conversions: {
     thumb: { width: 200, height: 200, fit: 'cover' },        // format webp, quality 80 by default
     card: { width: 640, format: 'jpeg', quality: 75 },
@@ -55,12 +57,22 @@ export default defineConfig((env) => ({
       },
     },
     deals: { model: 'Opportunity', collections: { files: { accept: ['application/pdf', 'image/*'] } } },
+    notes: { model: 'Note', plainRows: true, collections: { files: {} } },
   },
   images: { stripMetadata: true, maxPixels: 40_000_000, maxDimension: 12_000, maxFrames: 300, driver: 'auto' },
 }))
 ```
 
-Unknown settings are refused at boot with the setting named. The disk must exist and must not be public. `model` is the policy name (default: the singular of the table, `Product`).
+Unknown settings are refused at boot with the setting named. `model` is the policy name (default: the singular of the table, `Product`).
+
+**The disk must be private:** declared in `config/filesystems.ts`, with no `url`, not `visibility: 'public'`, not named `public`, and with its folder outside `public/` and every `storage:link` target (symbolic links and junctions resolved, case ignored). A disk added only with `extend()` is refused until the framework can say it is private (`StorageManager.isPrivate()`, framework 0.6).
+
+**How records are loaded.** A record's media follows the record's own model class and policy, so the package must load records the app's way:
+
+- with the framework's model catalog (framework 0.6), the class and policy the API serves the table under, and nothing else; a table the catalog can't name is refused (404);
+- on framework 0.5.8, register your class in a provider's `register()` or `boot()` that runs before the media provider boots: `app.make(MediaServiceToken).register(Product)` (deprecated: it goes when the catalog ships), or set `plainRows: true` with an explicit `model` on a table whose model has no global scopes or accessors its policy relies on.
+
+With neither, the app refuses to boot and names the table.
 
 ## App code
 
@@ -81,7 +93,7 @@ await media().clear(ownerOf(product))                                       // c
 
 App code is trusted like the ORM (no policy checks) but always runs in the current tenant. Mistakes are `MediaError`s with a `code`; for input, every issue at once (`media_validation_failed`).
 
-**Register your model class** when it has global scopes or its own connection, so record lookups go through it: `app.make(MediaServiceToken).register(Product)` in a provider's `boot`.
+`add()` takes `{ bytes }` or `{ stream }` (a stream that isn't a raster image is written as it is read). Inside your own transaction, the item's row joins it: if it rolls back, the new files are deleted, and deletes made in it wait for the commit.
 
 ## HTTP API
 
@@ -103,6 +115,7 @@ Mounted in the `api` group (CSRF on unsafe methods, rate limiting). Problems are
 - **Deny by default.** No policy, a missing method, an error or any answer but `true` denies. The installer's `app/policies/media.policy.ts` denies the manager list until you edit it.
 - **The same 404** for an unlisted table, a malformed id, a missing, trashed, hidden or other team's record or item.
 - **Files are served safely:** the stored type with `nosniff`, a sandboxing CSP, `Cross-Origin-Resource-Policy: same-origin`, `inline` only for raster images (SVG and everything else download as attachments), RFC 6266 file names.
+- **The manager list** shows that media exists on every record of the team; its name, file name and custom properties only where the reader may `view` the record (`redacted: true` otherwise).
 - **Strict queries:** unknown or repeated parameters are a `400`; unknown body fields are `422` issues, so `model_id`, `disk` or a tenant can never be sent.
 - **Without a team** (tenancy on), every route but the signed one answers `403 media_tenant_required`.
 
@@ -115,6 +128,9 @@ Mounted in the `api` group (CSRF on unsafe methods, rate limiting). Problems are
 - Use a private disk. Media is reachable only through a policy check or a signed link.
 - With tenancy on, the media table must have the tenant column: the app refuses to boot otherwise (install with teams on, or add `t.tenant()` in a migration).
 - In a single-file collection the newest upload wins, whatever order concurrent uploads finish in.
+- ISO media files (MP4, MOV, and HEIC/AVIF photos, which the framework reports as `video/mp4`) are accepted only by an exact `'video/mp4'` rule while stripping is on, never by `video/*` or `*/*`; they are stored as uploaded.
+- Each process converts one item at a time (two 40 MP decodes never share its memory), and the package turns sharp's cache off with `sharp.cache(false)`. That setting is process-wide: it applies to any other sharp use in the app too.
+- `media:clean --files` assumes the media disk's `media/` folder belongs to this package; don't write your own files there.
 
 Threat model and residual risks: RFC-0033 §12.
 

@@ -264,10 +264,11 @@ export const DEFAULT_SETTINGS: Readonly<Record<string, unknown>> = Object.freeze
       },
     },
     documents: {
+      model: 'Document',
       plainRows: true,
       collections: { files: { accept: ['application/pdf', 'image/*'] } },
     },
-    countries: { plainRows: true, collections: { flags: {} } },
+    countries: { model: 'Country', plainRows: true, collections: { flags: {} } },
   },
 })
 

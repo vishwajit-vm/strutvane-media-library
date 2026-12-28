@@ -266,7 +266,7 @@ function modelsOf(
       table,
       model: typeof model === 'string' ? model : modelNameFor(table),
       modelConfigured: typeof model === 'string',
-      plainRows: bool(value['plainRows'], `${where}.plainRows`, false),
+      plainRows: plainRowsOf(value['plainRows'], model, where),
       collections: Object.freeze(resolved),
     })
   }
@@ -413,6 +413,20 @@ function queueOf(raw: unknown): MediaSettings['queue'] {
   if (connection !== undefined && (typeof connection !== 'string' || !QUEUE_NAME.test(connection)))
     throw setting('queue.connection', 'a connection name from config/queue.ts')
   return Object.freeze(typeof connection === 'string' ? { connection, queue } : { queue })
+}
+
+/**
+ * `plainRows: true` authorizes with the policy named by `model`, so `model` must then be given:
+ * a policy guessed from the table name could belong to another model.
+ */
+function plainRowsOf(raw: unknown, model: unknown, where: string): boolean {
+  const on = bool(raw, `${where}.plainRows`, false)
+  if (on && model === undefined)
+    throw setting(
+      `${where}.model`,
+      "given with plainRows: true (the policy's name, such as 'Invoice')",
+    )
+  return on
 }
 
 function bytes(raw: unknown, where: string, fallback: number): number {

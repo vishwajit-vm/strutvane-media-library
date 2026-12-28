@@ -5,7 +5,8 @@
  *
  * Connections used (integration map): container tokens (`PolicyRegistryToken`, `LoggerToken`,
  * `ClockToken`, `StorageManagerToken`, `UrlSignerToken`, `QueueManagerToken`; its own
- * `MediaServiceToken` and `MediaImageDriverToken`), HTTP routes (`app.addRoutes`), a console
+ * `MediaServiceToken` and `MediaImageDriverToken`; the framework's `ModelCatalogToken` when it
+ * is bound, framework 0.6+), HTTP routes (`app.addRoutes`), a console
  * command and the installer.
  *
  * @module
@@ -23,7 +24,7 @@ import { cleanCommand } from './commands.ts'
 import { diskIsPrivate } from './disks.ts'
 import { MediaError } from './errors.ts'
 import { createHandlers, type MediaHandlers } from './http/handlers.ts'
-import { type DriverFailure, type ImageDriver, loadDriver, OneAtATime } from './image/driver.ts'
+import { type DriverFailure, type ImageDriver, loadDriver } from './image/driver.ts'
 import { MEDIA_TABLE } from './names.ts'
 import { hasTable, mediaIsTenantScoped } from './orm.ts'
 import { catalogOf, Owners } from './owners.ts'
@@ -71,18 +72,14 @@ export class MediaServiceProvider extends ServiceProvider {
       return this.#driver
     }
     const owners = new Owners({ settings, policies: () => app.make(PolicyRegistryToken), logger })
-    // The framework binds its model catalog before providers register (framework 0.6+).
-    owners.useCatalog(catalogOf(app))
     this.#owners = owners
-    // One conversion at a time per process: two 40 MP decodes never share a worker's memory.
-    const lane = new OneAtATime()
     const job = defineJob<{ readonly uuid: string }>({
       name: CONVERSION_JOB,
       tries: 3,
       backoff: [10, 60],
       timeout: 300,
       async handle(data, ctx) {
-        await lane.run(() => app.make(MediaServiceToken).convert(String(data.uuid), ctx.signal))
+        await app.make(MediaServiceToken).convert(String(data.uuid), ctx.signal)
       },
     })
     const queue = settings.queue
@@ -205,7 +202,9 @@ export class MediaServiceProvider extends ServiceProvider {
           },
         )
     }
-    // Last: every provider listed before this one has registered its classes by now.
+    // Last: every provider listed before this one has registered its classes by now, and the
+    // framework's model catalog (0.6+) is bound if the app has one.
+    this.#owners?.useCatalog(catalogOf(app))
     this.#owners?.freeze()
   }
 }

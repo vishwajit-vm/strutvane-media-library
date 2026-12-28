@@ -58,7 +58,9 @@ describe('MediaServiceProvider', () => {
       'media: the media table is not in the schema',
     ])
     const missing = await mediaApp({
-      settings: { models: { invoices: { plainRows: true, collections: { scans: {} } } } },
+      settings: {
+        models: { invoices: { model: 'Invoice', plainRows: true, collections: { scans: {} } } },
+      },
     })
     expect(missing.logger.messages('warn')).toEqual([
       'media: a table listed in config/media.ts is not in the schema',

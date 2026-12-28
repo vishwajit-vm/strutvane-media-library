@@ -202,20 +202,33 @@ function isMissingModule(error: unknown): boolean {
 }
 
 /**
- * Runs one task at a time per process: a worker converts one media item at once, so two 40 MP
- * decodes never share its memory (RFC-0033 §6.1), whatever the queue's concurrency.
+ * Runs one task at a time: the media service converts one item at once per process, so two
+ * 40 MP decodes never share its memory (RFC-0033 §6.1), whoever asks (a worker, the `sync`
+ * queue, an upload with `queue: false`, app code).
  *
  * @example
  * const lane = new OneAtATime()
- * await lane.run(() => service.convert(uuid))
+ * await lane.run(() => convert(uuid), signal)
  */
 export class OneAtATime {
   #tail: Promise<unknown> = Promise.resolve()
 
-  /** Run `task` after every task queued before it has settled. */
-  run<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.#tail.then(task)
-    this.#tail = result.catch(() => undefined)
-    return result
+  /**
+   * Run `task` once every task queued before it has settled. When `signal` aborts while it
+   * waits, the caller is answered at once and the task never starts.
+   */
+  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const turn = this.#tail.then(() => {
+      signal?.throwIfAborted()
+      return task()
+    })
+    this.#tail = turn.catch(() => undefined)
+    if (signal === undefined) return turn
+    return new Promise<T>((resolve, reject) => {
+      const abort = (): void => reject(signal.reason)
+      if (signal.aborted) abort()
+      else signal.addEventListener('abort', abort, { once: true })
+      turn.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+    })
   }
 }
