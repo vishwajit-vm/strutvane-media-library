@@ -22,3 +22,5 @@ Media attached to any record for Strutvane apps (spatie/laravel-medialibrary): o
 ## Boundaries (non-negotiable)
 
 - Connections used: container tokens (`PolicyRegistryToken`, `LoggerToken`, `ClockToken`, `StorageManagerToken`, `UrlSignerToken`, `QueueManagerToken`; its own `MediaServiceToken`, `MediaImageDriverToken`), HTTP routes (`app.addRoutes`), console commands, the installer.
+- Code map: `src/settings.ts` (config/media.ts), `src/service.ts` (all media operations), `src/inspect.ts` + `src/image/*` (content checks, header probe, metadata stripper, drivers), `src/http/*` (handlers, strict query parsing, safe responses), `src/provider.ts` (binds, routes, job, boot checks), `src/commands.ts` (`media:clean`), `src/installer.ts` + `src/install/stubs.ts`.
+- Storage keys are always derived (`media/<uuid>/<variant>.<ext>`), never read from input or the database; deletion only touches keys under the item's own prefix.
