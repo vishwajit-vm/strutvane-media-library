@@ -435,14 +435,18 @@ describe('drivers', () => {
 
   it('a conversion finishing after its item was deleted removes its own files', async () => {
     let release: () => void = () => undefined
+    let entered: () => void = () => undefined
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    let fxRef: MediaApp | undefined
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve
+    })
     const slow: ImageDriver = {
       name: 'slow',
       resizes: true,
       async convert(bytes, spec) {
+        entered()
         await gate
         return {
           bytes: bytes.subarray(0, 10),
@@ -460,14 +464,13 @@ describe('drivers', () => {
         models: { products: { collections: { g: { conversions: ['thumb'] } } } },
       },
     })
-    fxRef = fx
     const id = await product(fx)
     const jpeg = await image('jpeg', 64, 48)
     const adding = fx.as(undefined, (s) => s.add({ table: 'products', id }, 'g', { bytes: jpeg }))
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    // The row is ready and the conversion is running: delete the item under it.
+    await inside
     const [row] = await fx.raw(sql`SELECT uuid FROM media`)
-    const uuid = String(row?.['uuid'])
-    await fxRef.as(undefined, (s: MediaService) => s.delete(uuid))
+    await fx.as(undefined, (s: MediaService) => s.delete(String(row?.['uuid'])))
     release()
     await adding
     expect(files(fx)).toEqual([])

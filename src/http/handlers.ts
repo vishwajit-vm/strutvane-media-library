@@ -69,6 +69,8 @@ export interface MediaHandlers {
 
 /** Form fields an upload may carry besides the file. */
 const UPLOAD_FIELDS: readonly string[] = ['name', 'custom_properties']
+/** The most form fields read from an upload (the known ones plus a few to report as unknown). */
+const MAX_FORM_FIELDS = 10
 /** The largest JSON text accepted in the `custom_properties` form field. */
 const MAX_FIELD_BYTES = 16 * 1024
 /** The most ids one reorder takes. */
@@ -189,9 +191,10 @@ export function createHandlers(options: HandlerOptions): MediaHandlers {
           maxTotalSize: collection.maxSize,
           maxFiles: 1,
           fileFields: ['file'],
-          maxFields: UPLOAD_FIELDS.length,
+          // Room for a few unexpected fields, so they are reported as issues instead of a 413.
+          maxFields: MAX_FORM_FIELDS,
           maxFieldSize: MAX_FIELD_BYTES,
-          maxParts: UPLOAD_FIELDS.length + 1,
+          maxParts: MAX_FORM_FIELDS + 2,
           idleTimeoutMs: 30_000,
           totalTimeoutMs: 120_000,
         })

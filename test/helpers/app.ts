@@ -449,3 +449,29 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
     },
   }
 }
+
+/** What a command run returns in the tests. */
+export interface CommandRun {
+  readonly lines: string[]
+  readonly result: Promise<{ readonly data: Record<string, unknown> }>
+}
+
+/** Run a registered console command with flags, collecting its output lines. */
+export function runCommand(
+  fx: MediaApp,
+  name: string,
+  flags: Readonly<Record<string, unknown>> = {},
+): CommandRun {
+  type Command = {
+    readonly name: string
+    run(ctx: unknown): Promise<{ data: Record<string, unknown> }>
+  }
+  const command = (fx.app.commands as readonly Command[]).find((c) => c.name === name)
+  if (command === undefined) throw new Error(`${name} is not registered`)
+  const lines: string[] = []
+  const out = {
+    success: (line: string) => lines.push(line),
+    info: (line: string) => lines.push(line),
+  }
+  return { lines, result: command.run({ args: {}, flags, out }) }
+}

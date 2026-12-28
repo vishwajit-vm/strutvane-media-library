@@ -357,7 +357,9 @@ export class MediaService {
     await this.#guard(() => set(row, { status: 'ready' }))
     if (collection.single) await this.#replaceOthers(owner.table, recordKey, collection.name, uuid)
     if (Object.keys(planned).length > 0) await this.#queue(uuid)
-    return itemOf(row)
+    // Re-read: conversions made in the request (or by a sync queue) show in the answer.
+    const fresh = await this.#row(uuid).catch(() => undefined)
+    return itemOf(fresh ?? row)
   }
 
   /**

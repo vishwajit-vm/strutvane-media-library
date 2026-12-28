@@ -123,16 +123,46 @@
         "create_media_table"
       ],
       "routes": [
-        { "method": "GET", "path": "/api/_media" },
-        { "method": "GET", "path": "/api/_media/{table}/{id}" },
-        { "method": "POST", "path": "/api/_media/{table}/{id}/{collection}" },
-        { "method": "PUT", "path": "/api/_media/{table}/{id}/{collection}/order" },
-        { "method": "GET", "path": "/api/_media/items/{media}" },
-        { "method": "PATCH", "path": "/api/_media/items/{media}" },
-        { "method": "DELETE", "path": "/api/_media/items/{media}" },
-        { "method": "GET", "path": "/api/_media/items/{media}/file" },
-        { "method": "GET", "path": "/api/_media/items/{media}/url" },
-        { "method": "GET", "path": "/api/_media/signed/{media}/{variant}" }
+        {
+          "method": "GET",
+          "path": "/api/_media"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_media/{table}/{id}"
+        },
+        {
+          "method": "POST",
+          "path": "/api/_media/{table}/{id}/{collection}"
+        },
+        {
+          "method": "PUT",
+          "path": "/api/_media/{table}/{id}/{collection}/order"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_media/items/{media}"
+        },
+        {
+          "method": "PATCH",
+          "path": "/api/_media/items/{media}"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/_media/items/{media}"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_media/items/{media}/file"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_media/items/{media}/url"
+        },
+        {
+          "method": "GET",
+          "path": "/api/_media/signed/{media}/{variant}"
+        }
       ],
       "providers": [
         "@strutvane/media-library/provider"
