@@ -1,6 +1,10 @@
 # strutvane-media-library
 
-> **Status: 0.1 in development** (branch `feat/media-library-0.1`, not on npm yet). Design: hub [RFC-0033](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0033-media-library.md) (draft, hub#91).
+[![npm](https://img.shields.io/npm/v/@strutvane/media-library)](https://www.npmjs.com/package/@strutvane/media-library)
+
+**npm:** [`@strutvane/media-library`](https://www.npmjs.com/package/@strutvane/media-library) · **Changelog:** [CHANGELOG.md](CHANGELOG.md) · **Docs:** [strutvane-docs.vercel.app](https://strutvane-docs.vercel.app/)
+
+> **Status:** 0.1.0 is released on npm; changes are listed in the [CHANGELOG](CHANGELOG.md). Design: hub [RFC-0033](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0033-media-library.md) (draft, hub#91).
 
 **Media attached to any record** for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, in the spirit of spatie/laravel-medialibrary: named collections with rules, ordering, custom properties, thumbnails and responsive widths, metadata stripping, and policy-checked serving with signed temporary links.
 
