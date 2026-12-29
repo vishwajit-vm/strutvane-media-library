@@ -95,6 +95,27 @@ describe('installer', () => {
     expect(read(forced, MIGRATION_PATH)).toContain("t.tenant('tenant_id')")
   })
 
+  it('detects tenancy in the JSON-shaped config/tenancy.ts create-strutvane writes (A-16)', async () => {
+    const root = skeleton()
+    // create-strutvane 0.5.7 `tenancyConfig()` for a teams app, byte for byte (quoted keys).
+    writeFileSync(
+      join(root, 'config', 'tenancy.ts'),
+      '// Teams: each customer company sees only its own data. Isolation: the ORM tenant scope.\n' +
+        '// `node strut migrate` and `db:seed` read this file directly, so keep it plain data.\n' +
+        '// "resolver": how a request picks its team (the in-app team switcher, or the subdomain).\n' +
+        'export default {\n  "enabled": true,\n  "column": "team_id",\n  "resolver": "switcher"\n}\n',
+    )
+    await runInstaller(installer, { projectRoot: root })
+    expect(read(root, MIGRATION_PATH)).toContain("t.tenant('team_id')")
+    const off = skeleton()
+    writeFileSync(
+      join(off, 'config', 'tenancy.ts'),
+      '// Teams are off. That takes "enabled" here.\nexport default {\n  "enabled": false,\n  "column": "tenant_id"\n}\n',
+    )
+    await runInstaller(installer, { projectRoot: off })
+    expect(read(off, MIGRATION_PATH)).not.toContain('t.tenant(')
+  })
+
   it('uses the app’s tenant column and refuses unsafe column names', async () => {
     const root = skeleton(true, 'team_id')
     await runInstaller(installer, { projectRoot: root })
