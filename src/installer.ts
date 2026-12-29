@@ -13,6 +13,7 @@ import {
   POLICY_PATH,
   POLICY_SOURCE,
 } from './install/stubs.ts'
+import { DEFAULT_TENANT_COLUMN, readTenancy } from './install/tenancy.ts'
 
 const PROVIDER = { specifier: '@strutvane/media-library/provider', name: 'MediaServiceProvider' }
 const CONFIG = { specifier: './media.ts', name: 'media' }
@@ -74,18 +75,19 @@ async function writeOnce(ctx: DevkitInstallContext, path: string, source: string
   else await ctx.fs.write(path, source)
 }
 
-/** Tenancy from `--tenancy` / `--no-tenancy`, else from `config/tenancy.ts` (comments ignored). */
+/**
+ * Tenancy from `--tenancy` / `--no-tenancy`, else from `config/tenancy.ts` read as text (key bare
+ * or quoted, comments ignored; see `install/tenancy.ts`). No file means no teams.
+ */
 async function tenancyOf(
   ctx: DevkitInstallContext,
 ): Promise<{ readonly tenancy: boolean; readonly column: string }> {
-  const exists = await ctx.fs.exists('config/tenancy.ts')
-  const code = exists
-    ? (await ctx.fs.read('config/tenancy.ts'))
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/(^|[^:'"])\/\/.*$/gm, '$1')
-    : ''
-  const column = /\bcolumn\s*:\s*['"]([a-z][a-z0-9_]{0,62})['"]/.exec(code)?.[1] ?? 'tenant_id'
+  const text = (await ctx.fs.exists('config/tenancy.ts'))
+    ? readTenancy(await ctx.fs.read('config/tenancy.ts'))
+    : { enabled: undefined, column: DEFAULT_TENANT_COLUMN, computed: false }
   const answer = ctx.answers['tenancy']
-  const tenancy = typeof answer === 'boolean' ? answer : /\benabled\s*:\s*true\b/.test(code)
-  return { tenancy, column }
+  return {
+    tenancy: typeof answer === 'boolean' ? answer : text.enabled === true,
+    column: text.column,
+  }
 }

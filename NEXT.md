@@ -3,8 +3,11 @@
 ## `fix/installs-manifest` (2026-12-29): 0.1.1, catalogue manifest shape
 
 - `strutvane.installs.env` entries are objects (`key`, `description`, `secret`, `example` = the installer's default) instead of bare names; `strutvane.description` shortened to the catalogue's 60 characters. Hub `check-manifest` passes.
-- New `test/manifest.test.ts` + `test/helpers/catalogue-manifest.ts`: the block against the catalogue rules (copied from the hub catalogue tool, PR #107) and against what the installer really writes to `.env` / `.env.example`. Installer code unchanged.
-- Patch changeset; version PR `release/0.1.1` stacked on the feature PR.
+- New `test/manifest.test.ts` + `test/helpers/catalogue-manifest.ts`: the block against the catalogue rules (copied from the hub catalogue tool, PR #107) and against what the installer really writes to `.env` / `.env.example`.
+- **A-16 (#13):** `install:media-library` read `config/tenancy.ts` with a bare-key regex, so the JSON file create-strutvane writes (`"enabled": true`) counted as teams off and the `media` table had no tenant column. New `src/install/tenancy.ts` reads it the way the framework's generators do (framework `console/make/app-tenancy.ts`, not exported on 0.5.9; shared helper proposed in framework#151): comments dropped, key bare or quoted, `column` too. Tests: `test/tenancy.test.ts` and an installer test with create-strutvane 0.5.7's exact file.
+- **Commands (same defect as A-14):** `node strut media:clean` answered "Unknown command": the CLI only loads `strutvane.commands`, never provider `app.addCommand()` commands. New `src/cli.ts` (+ tsdown entry, `"commands": "./dist/cli.mjs"`): same name/help/flags, boots the app and runs the provider's command, always shuts down. `test/cli.test.ts` runs the framework's real `runCli` against an app with the package in `node_modules`.
+- Not taken here (reported to the coordinator): #14 (conversion stays pending, A-19), #15 (config models need register(), A-18), #16 (about:blank, A-03, shared with 8 add-ons).
+- Patch changesets; version PR `release/0.1.1` stacked on the feature PR.
 
 Branch: `feat/media-library-0.1` (from `origin/main`, which held only README and LICENSE). Design: hub RFC-0033 (draft hub#91).
 
