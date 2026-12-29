@@ -1,5 +1,11 @@
 # NEXT: `feat/media-library-0.1`
 
+## `fix/installs-manifest` (2026-12-29): 0.1.1, catalogue manifest shape
+
+- `strutvane.installs.env` entries are objects (`key`, `description`, `secret`, `example` = the installer's default) instead of bare names; `strutvane.description` shortened to the catalogue's 60 characters. Hub `check-manifest` passes.
+- New `test/manifest.test.ts` + `test/helpers/catalogue-manifest.ts`: the block against the catalogue rules (copied from the hub catalogue tool, PR #107) and against what the installer really writes to `.env` / `.env.example`. Installer code unchanged.
+- Patch changeset; version PR `release/0.1.1` stacked on the feature PR.
+
 Branch: `feat/media-library-0.1` (from `origin/main`, which held only README and LICENSE). Design: hub RFC-0033 (draft hub#91).
 
 ## Done

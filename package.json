@@ -98,7 +98,7 @@
     "manifestVersion": 1,
     "id": "media-library",
     "displayName": "Media library",
-    "description": "Files and images attached to any record, in ordered collections, with thumbnails and responsive sizes",
+    "description": "Files and images on any record, with thumbnails and sizes",
     "category": "data",
     "tags": [
       "media",
@@ -116,8 +116,18 @@
         "config/media.ts"
       ],
       "env": [
-        "MEDIA_DISK",
-        "MEDIA_QUEUE"
+        {
+          "key": "MEDIA_DISK",
+          "description": "The disk media is stored on (config/filesystems.ts); keep it private",
+          "secret": false,
+          "example": "local"
+        },
+        {
+          "key": "MEDIA_QUEUE",
+          "description": "The queue image conversions run on",
+          "secret": false,
+          "example": "default"
+        }
       ],
       "migrations": [
         "create_media_table"
