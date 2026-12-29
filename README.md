@@ -18,7 +18,7 @@
 - **Conversions** (`thumb: { width: 200, height: 200, fit: 'cover' }`) and **responsive widths** (`[320, 640, 960]`) made on the framework queue after the upload commits. With `sharp` installed they are WebP/JPEG/PNG files; without it they are recorded as `skipped` and the original is served.
 - A JSON API under `/api/_media`: upload, list, reorder, rename, delete, download, signed links, and a manager list. Every record route asks the record's own policy. Deny by default.
 - **Signed temporary links** (`temporaryUrl()`, `srcset()`) for `<img>` tags, served without a session but only for the item, the variant and the team they were signed for.
-- `media:clean`: removes unfinished uploads, finishes interrupted deletions and removes media whose record is gone. `--files` also removes item folders on the disk that no row knows (only files older than an hour).
+- `node strut media:clean`: removes unfinished uploads (older than `--older-than` minutes, 60 by default), finishes interrupted deletions and removes media whose record is gone. `--files` also removes item folders on the disk that no row knows (older than `--older-than`, and never younger than an hour); `--dry-run` only counts. With tenancy on it runs for one team at a time: `--tenant=<id>` is required.
 - Large files that aren't raster images (PDFs, videos) are **streamed** to the disk while they are counted and hashed; only images, which are probed and stripped, are read into memory.
 
 ### How it relates to `@strutvane/files`
@@ -70,7 +70,7 @@ Unknown settings are refused at boot with the setting named. `model` is the poli
 **How records are loaded.** A record's media follows the record's own model class and policy, so the package must load records the app's way:
 
 - with the framework's model catalog (framework 0.6), the class and policy the API serves the table under, and nothing else; a table the catalog can't name is refused (404);
-- on framework 0.5.8, register your class in a provider's `register()` or `boot()` that runs before the media provider boots: `app.make(MediaServiceToken).register(Product)` (deprecated: it goes when the catalog ships), or set `plainRows: true` with an explicit `model` on a table whose model has no global scopes or accessors its policy relies on.
+- on framework 0.5 (0.5.8 and 0.5.9 have no model catalog), register your class in a provider's `register()` or `boot()` that runs before the media provider boots: `app.make(MediaServiceToken).register(Product)` (deprecated: it goes when the catalog ships), or set `plainRows: true` with an explicit `model` on a table whose model has no global scopes or accessors its policy relies on.
 
 With neither, the app refuses to boot and names the table.
 
