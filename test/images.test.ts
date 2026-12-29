@@ -2,7 +2,7 @@
  * The pure-TS image code: the header probe, the metadata stripper and the EXIF orientation,
  * against real files from sharp, hand-built attack headers and fuzzed input.
  */
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import sharp from 'sharp'
 import { describe, expect, it } from 'vitest'
 import { concat } from '../src/image/bytes.ts'
@@ -98,8 +98,8 @@ describe('probeImage', () => {
     expect(formatOf('image/svg+xml')).toBeUndefined()
   })
 
-  it('never throws and never reports an impossible size on fuzzed input', () => {
-    fc.assert(
+  it('never throws and never reports an impossible size on fuzzed input', async () => {
+    await fc.assert(
       fc.property(fc.uint8Array({ maxLength: 512 }), (bytes) => {
         const found = probeImage(bytes)
         if (found !== undefined) expect(found.width * found.height).toBeGreaterThan(0)
@@ -110,7 +110,7 @@ describe('probeImage', () => {
 
   it('never throws on mutated real headers', async () => {
     const seeds = await Promise.all(FORMATS.map((format) => image(format, 20, 20)))
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 3 }),
         fc.array(fc.tuple(fc.nat(400), fc.nat(255)), { maxLength: 8 }),
