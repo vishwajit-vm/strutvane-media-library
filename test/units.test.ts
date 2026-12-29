@@ -2,7 +2,7 @@
  * Small modules on their own: properties, hidden characters, the stored-column readers, query
  * parsing, response headers, capped reads, errors, names, the driver loader and the policy checks.
  */
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import sharp from 'sharp'
 import { describe, expect, it } from 'vitest'
 import {
@@ -95,8 +95,8 @@ describe('custom properties', () => {
     expect(readProperties('')).toEqual({})
   })
 
-  it('never throws on fuzzed JSON', () => {
-    fc.assert(
+  it('never throws on fuzzed JSON', async () => {
+    await fc.assert(
       fc.property(fc.jsonValue(), (value) => void checkProperties(value)),
       { numRuns: 500 },
     )
