@@ -70,7 +70,7 @@ Unknown settings are refused at boot with the setting named. `model` is the poli
 **How records are loaded.** A record's media follows the record's own model class and policy, so the package must load records the app's way:
 
 - with the framework's model catalog (framework 0.6), the class and policy the API serves the table under, and nothing else; a table the catalog can't name is refused (404);
-- on framework 0.5.8, register your class in a provider's `register()` or `boot()` that runs before the media provider boots: `app.make(MediaServiceToken).register(Product)` (deprecated: it goes when the catalog ships), or set `plainRows: true` with an explicit `model` on a table whose model has no global scopes or accessors its policy relies on.
+- on framework 0.5.8, register your class in a provider's `register()` or `boot()` that runs before the media provider boots, for example the `boot()` of `app/providers/app.provider.ts`: `media().register(Product)` or `app.make(MediaServiceToken).register(Product)` (deprecated: it goes when the catalog ships), or set `plainRows: true` with an explicit `model` on a table whose model has no global scopes or accessors its policy relies on.
 
 With neither, the app refuses to boot and names the table.
 

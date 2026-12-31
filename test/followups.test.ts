@@ -123,6 +123,18 @@ describe('record sources (RFC-0033 §4, §17 item 1)', () => {
     )
   })
 
+  // media-library#15: the dev server prints only the message, so the message itself carries the
+  // exact fix: where to register the class, the import, and that framework 0.6 needs none of it.
+  it('the boot error says exactly where and how to register the class', async () => {
+    const error = await mediaApp({ register: false }).catch((e: unknown) => e)
+    const message = (error as Error).message
+    expect(message).toContain('media().register(Product)')
+    expect(message).toContain('boot() of app/providers/app.provider.ts')
+    expect(message).toContain("import { media } from '@strutvane/media-library'")
+    expect(message).toContain('plainRows: true')
+    expect(message).toContain('framework 0.6')
+  })
+
   it('register() after boot, or with a class of another name, is a config error', async () => {
     const fx = await mediaApp()
     const Base = (Model as unknown as (table: string) => abstract new () => object)('products')
