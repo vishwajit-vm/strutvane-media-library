@@ -28,7 +28,7 @@ import { type DriverFailure, type ImageDriver, loadDriver } from './image/driver
 import { MEDIA_TABLE } from './names.ts'
 import { hasTable, mediaIsTenantScoped } from './orm.ts'
 import { catalogOf, Owners } from './owners.ts'
-import { MediaService, unscopedMedia } from './service.ts'
+import { CONVERSION_JOB_TIMEOUT_SECONDS, MediaService, unscopedMedia } from './service.ts'
 import { CONFIG_KEY, isPlainObject, type MediaSettings, resolveSettings } from './settings.ts'
 import { MediaImageDriverToken, MediaServiceToken } from './tokens.ts'
 
@@ -77,7 +77,7 @@ export class MediaServiceProvider extends ServiceProvider {
       name: CONVERSION_JOB,
       tries: 3,
       backoff: [10, 60],
-      timeout: 300,
+      timeout: CONVERSION_JOB_TIMEOUT_SECONDS,
       async handle(data, ctx) {
         await app.make(MediaServiceToken).convert(String(data.uuid), ctx.signal)
       },

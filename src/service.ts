@@ -89,8 +89,21 @@ const MEDIA_FILE = /^media\/([0-9a-f-]{36})\/([^/]+)$/
  */
 const FILES_MIN_AGE_MS = 60 * 60_000
 
-/** The share of a conversion job's 300 s timeout spent before the rest is marked failed. */
-export const CONVERSION_BUDGET_MS = 240_000
+/**
+ * The conversion job's timeout, in seconds. The framework refuses to dispatch a job whose timeout
+ * doesn't stay 5 s below its connection's `retryAfter` (default 90 s), so it is 80: a fresh app's
+ * `database` or `redis` connection takes the job as configured (issue #14: a 300 s timeout made
+ * every dispatch fail, and conversions stayed `pending`).
+ */
+export const CONVERSION_JOB_TIMEOUT_SECONDS = 80
+
+/**
+ * How long one job keeps starting conversions before the rest is marked failed: one more
+ * conversion ({@link CONVERSION_TIMEOUT_SECONDS}) and saving its record still fit in the job's
+ * timeout (40 s).
+ */
+export const CONVERSION_BUDGET_MS: number =
+  (CONVERSION_JOB_TIMEOUT_SECONDS - CONVERSION_TIMEOUT_SECONDS - 10) * 1000
 
 /** Rows handled per batch by `clean`. */
 export const CLEAN_BATCH = 500
@@ -1292,15 +1305,52 @@ export class MediaService {
     return superseded
   }
 
+  /**
+   * Start an item's conversions: on the queue, or in the request when there is no queue or the
+   * driver can't resize (then they are only recorded as `skipped`: no decode, so no job is
+   * needed, and the answer never says `pending` for work no worker would do).
+   */
   async #queue(uuid: string): Promise<void> {
     const dispatch = this.#deps.dispatch
     try {
-      if (dispatch === undefined) await this.convert(uuid)
+      if (dispatch === undefined || !(await this.#resizes())) await this.convert(uuid)
       else await dispatch(uuid)
     } catch (error) {
-      // The file is stored; conversions stay pending and a later run (or retry) makes them.
-      this.#log().warn('media: conversions could not be started', describe(error))
+      // The file is stored. Its conversions are marked failed (not left pending for a job that
+      // was never queued); convert() makes them once the queue is fixed.
+      this.#log().warn('media: conversions could not be started', {
+        ...describe(error),
+        hint: `Check the queue connection of config/media.ts in config/queue.ts: it must exist, and its retryAfter must be above ${CONVERSION_JOB_TIMEOUT_SECONDS + 5} s (the conversion job's timeout is ${CONVERSION_JOB_TIMEOUT_SECONDS} s).`,
+      })
+      await this.#markNotQueued(uuid).catch((reason: unknown) => {
+        this.#log().warn('media: marking conversions as not queued failed', describe(reason))
+      })
     }
+  }
+
+  /** Can the driver resize? `true` when it fails to load: the queued job then fails visibly. */
+  async #resizes(): Promise<boolean> {
+    return this.#deps.driver().then(
+      (driver) => driver.resizes,
+      () => true,
+    )
+  }
+
+  /** Mark an item's pending conversions failed (`not_queued`). */
+  async #markNotQueued(uuid: string): Promise<void> {
+    const row = await this.#row(uuid)
+    if (row === undefined) return
+    const next = Object.assign(
+      Object.create(null) as Record<string, ConversionRecord>,
+      readConversions(row['conversions']),
+    )
+    let changed = false
+    for (const [name, record] of Object.entries(next))
+      if (record.state === 'pending') {
+        next[name] = { state: 'failed', reason: 'not_queued' }
+        changed = true
+      }
+    if (changed) await this.#guard(() => set(row, { conversions: JSON.stringify(next) }))
   }
 
   async #row(uuid: string): Promise<MutableRow | undefined> {
