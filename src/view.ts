@@ -23,7 +23,10 @@ export interface ConversionRecord {
   readonly width?: number
   readonly height?: number
   readonly size?: number
-  /** `skipped` and `failed` only: a code of ours (`no_image_driver`, `conversion_failed`). */
+  /**
+   * `skipped` and `failed` only: a code of ours (`no_image_driver`, `not_an_image`,
+   * `conversion_failed`, or `not_queued` when the conversion job couldn't be dispatched).
+   */
   readonly reason?: string
 }
 
@@ -35,6 +38,7 @@ const REASONS: ReadonlySet<string> = new Set([
   'no_image_driver',
   'conversion_failed',
   'not_an_image',
+  'not_queued',
 ])
 const MIMES: ReadonlySet<string> = new Set(['image/webp', 'image/jpeg', 'image/png'])
 

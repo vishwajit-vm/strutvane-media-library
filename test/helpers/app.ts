@@ -46,6 +46,7 @@ import {
   sqliteDriver,
   unsafeRaw,
 } from '@strutvane/framework/database'
+import { createQueueTables } from '@strutvane/framework/queue'
 import { afterEach } from 'vitest'
 import type { ImageDriver } from '../../src/image/driver.ts'
 import { MIGRATION_FILE_NAME, migrationSource } from '../../src/install/stubs.ts'
@@ -297,6 +298,11 @@ export interface MediaAppOptions {
   readonly register?: false | ModelClassLike
   /** Bind extra container values before the app boots (providers register at boot). */
   readonly bind?: (app: Application) => void
+  /**
+   * `config/queue.ts` (default: the framework's, the `sync` connection in testing). With a
+   * `database` connection the queue tables are created before boot.
+   */
+  readonly queue?: Readonly<Record<string, unknown>>
 }
 
 /** Swap the ORM's schema for one whose media table has no tenant column (the app tables keep theirs). */
@@ -367,6 +373,8 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
       : new Connection(pgliteDriver(await PGlite.create()))
   cleanups.push(() => connection.close())
   if (options.tables !== false) await runMigrations(connection, replay)
+  if (options.queue !== undefined)
+    await runWithoutTenant('test setup', () => createQueueTables(connection))
   if (options.runtimeRole === true && engine === 'pglite') {
     await runWithoutTenant('test setup', async () => {
       await connection.run(sql`CREATE ROLE app_runtime NOLOGIN`)
@@ -435,6 +443,7 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
         ? {}
         : { filesystems: defineConfig(() => options.filesystems) }),
       ...(settings === null ? {} : { media: defineConfig(() => settings) }),
+      ...(options.queue === undefined ? {} : { queue: defineConfig(() => options.queue) }),
     })
     .withProviders([MediaServiceProvider, TestProvider])
     .create()
