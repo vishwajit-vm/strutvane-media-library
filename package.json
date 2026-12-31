@@ -73,7 +73,7 @@
     "test:perf": "vitest run --config vitest.perf.config.ts"
   },
   "peerDependencies": {
-    "@strutvane/framework": "^0.5.0",
+    "@strutvane/framework": "^0.5.0 || ^0.6.0",
     "sharp": "^0.35.0"
   },
   "peerDependenciesMeta": {
@@ -108,8 +108,8 @@
     ],
     "kind": "package",
     "docs": "https://github.com/vishwajit-vm/strutvane-media-library#readme",
-    "framework": "^0.5.0",
-    "compat": "^0.5.0",
+    "framework": "^0.5.0 || ^0.6.0",
+    "compat": "^0.5.0 || ^0.6.0",
     "commands": "./dist/cli.mjs",
     "installer": "./dist/installer.mjs",
     "installs": {
