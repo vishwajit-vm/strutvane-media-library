@@ -21,9 +21,9 @@
 - `media:clean`: removes unfinished uploads, finishes interrupted deletions and removes media whose record is gone. `--files` also removes item folders on the disk that no row knows (only files older than an hour).
 - Large files that aren't raster images (PDFs, videos) are **streamed** to the disk while they are counted and hashed; only images, which are probed and stripped, are read into memory.
 
-### How it relates to `@strutvane/files`
+### How it relates to `@strutvane/storage`
 
-`@strutvane/files` stores single uploads on a field with its own variants. The media library adds collections, ordering, custom properties, named conversions, responsive images and a manager. The two never import each other; both use only the framework's `StorageManager`. Pick one per field. RFC-0033 §3 has the full comparison.
+`@strutvane/storage` stores single uploads on a field with its own variants. The media library adds collections, ordering, custom properties, named conversions, responsive images and a manager. The two never import each other; both use only the framework's `StorageManager`. Pick one per field. RFC-0033 §3 has the full comparison.
 
 ## Install
 
