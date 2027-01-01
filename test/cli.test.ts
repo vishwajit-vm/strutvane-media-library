@@ -78,9 +78,12 @@ async function cli(
 
 /** The parts of a command context `media:clean` uses. */
 function context(root: string, flags: Readonly<Record<string, unknown>> = {}): CommandContext {
+  // --dry-run is the CLI's global flag: it reaches the command as globals.dryRun.
+  const { 'dry-run': dryRun, ...rest } = flags
   const ctx = {
     args: {},
-    flags,
+    flags: rest,
+    globals: { dryRun: dryRun === true },
     requireProject: () => ({ root, packageJson: {} }),
     out: { line: () => undefined, info: () => undefined, success: () => undefined },
   }
@@ -110,6 +113,8 @@ describe('node strut media:clean', () => {
     const clean = mediaCliCommands({ load: async () => fx.app }).find(
       (command) => command.name === 'media:clean',
     )
+    // The CLI passes --dry-run only to commands that declare it (framework 0.6.2+).
+    expect(clean?.supportsDryRun).toBe(true)
     const outcome = await clean?.run(context(tempDir('media-cli-run-'), { 'dry-run': true }))
     expect(outcome?.data).toEqual(expect.objectContaining({ pending: 0, orphans: 0, dryRun: true }))
     // An app it did not boot is left running.
