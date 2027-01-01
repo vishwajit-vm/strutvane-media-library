@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/media-library",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Media attached to any record for Strutvane apps, like spatie/laravel-medialibrary: named collections with content-sniffed rules, ordering, custom properties, image conversions and responsive widths on the queue, metadata stripping, policy-checked serving and signed temporary links.",
   "keywords": [
     "strutvane",
