@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | Package | `@strutvane/media-library` |
-| Needs | `@strutvane/framework` `^0.5.0 || ^0.6.0` (peer); `sharp` `^0.35.0` (optional peer, for conversions) |
+| Needs | `@strutvane/framework` `^0.5.0 || ^0.6.0 || ^0.7.0` (peer); `sharp` `^0.35.0` (optional peer, for conversions) |
 | License | MIT © Vishwajit Mall |
 
 ## What you get
