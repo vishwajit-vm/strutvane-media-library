@@ -8,7 +8,7 @@ Project memory for Claude Code in this repository. Keep it short, accurate and c
 
 ## What this repo is
 
-Media attached to any record for Strutvane apps (spatie/laravel-medialibrary): one polymorphic `media` table keyed by table name, named collections with rules decided from the file's bytes, ordering, custom properties, image conversions and responsive widths on the framework queue through an image driver (sharp optional peer, pure-JS probe/strip fallback), metadata stripping, policy-checked serving and signed temporary links under `/api/_media`. An **add-on**: depends only on `@strutvane/framework` (peer + dev, `^0.5.0`; dev pinned to 0.5.8) through its public subpaths, never on another add-on (not even `@strutvane/files`; they meet only through the framework's `StorageManager`). Design: hub RFC-0033 (`docs/rfcs/0033-media-library.md`, accepted 2026-12-28, hub#91).
+Media attached to any record for Strutvane apps (spatie/laravel-medialibrary): one polymorphic `media` table keyed by table name, named collections with rules decided from the file's bytes, ordering, custom properties, image conversions and responsive widths on the framework queue through an image driver (sharp optional peer, pure-JS probe/strip fallback), metadata stripping, policy-checked serving and signed temporary links under `/api/_media`. An **add-on**: depends only on `@strutvane/framework` (peer + dev, `^0.5.0`; dev pinned to 0.5.8) through its public subpaths, never on another add-on (not even `@strutvane/storage`; they meet only through the framework's `StorageManager`). Design: hub RFC-0033 (`docs/rfcs/0033-media-library.md`, accepted 2026-12-28, hub#91).
 
 ## Status
 
