@@ -79,8 +79,9 @@ export type TypeCheck =
   | { readonly ok: false; readonly issues: readonly ValidationIssue[] }
 
 /**
- * Is this an ISO base media file (`ftyp` box: MP4, MOV, HEIC, AVIF)? The framework's
- * `detectMime` reports every one as `video/mp4`, photos included (RFC-0033 §11, gap 11).
+ * Is this an ISO base media file (`ftyp` box: MP4, MOV, HEIC, AVIF)? Framework 0.5.8's
+ * `detectMime` reports every one as `video/mp4`, photos included (RFC-0033 §11, gap 11); 0.6+
+ * names HEIC, AVIF, QuickTime and 3GP by their brand (framework#90).
  *
  * @example
  * isIsoMedia(head) // true for an iPhone HEIC photo
@@ -114,7 +115,7 @@ export function checkType(
   // A type the stripper can't clean would keep its GPS and camera data. With stripping on, it is
   // accepted only when the collection names it exactly, never via image/* or */*: image types
   // such as TIFF and BMP, and every ISO media file, which may be a HEIC or AVIF photo labelled
-  // video/mp4 (only an exact 'video/mp4' rule takes those).
+  // video/mp4 on framework 0.5.8 (only a rule naming the exact type takes those).
   const unstrippable = format === undefined && (mime.startsWith('image/') || isIsoMedia(sniffed))
   if (unstrippable && images.stripMetadata && !collection.accept.includes(mime))
     return refuse('file_type_not_allowed')

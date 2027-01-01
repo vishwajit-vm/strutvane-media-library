@@ -20,6 +20,7 @@ import {
   DatabaseConnectionToken,
   DEFAULT_SESSION_COOKIE,
   defineConfig,
+  ModelCatalogToken,
   type Policy,
   PolicyRegistryToken,
   ServiceProvider,
@@ -166,6 +167,20 @@ export const ProductClass: ModelClassLike = (() => {
     'products',
   )
   return class Product extends Base {} as unknown as ModelClassLike
+})()
+
+/** Classes over `documents` and `countries`, named like their policies (framework 0.6+ catalog). */
+const DocumentClass: ModelClassLike = (() => {
+  const Base = (Model as unknown as (table: string) => abstract new (...args: never[]) => object)(
+    'documents',
+  )
+  return class Document extends Base {} as unknown as ModelClassLike
+})()
+const CountryClass: ModelClassLike = (() => {
+  const Base = (Model as unknown as (table: string) => abstract new (...args: never[]) => object)(
+    'countries',
+  )
+  return class Country extends Base {} as unknown as ModelClassLike
 })()
 
 function has(user: AuthUser | null, role: string): boolean {
@@ -403,6 +418,18 @@ export async function mediaApp(options: MediaAppOptions = {}): Promise<MediaApp>
   }
   class TestProvider extends ServiceProvider {
     override register(app: Application): void {
+      // Framework 0.6+ binds a model catalog, which the package reads instead of register() and
+      // plainRows (src/owners.ts): the app registers its classes there, as a real app does for a
+      // table no route serves.
+      // (test/followups.test.ts hides the token to exercise the 0.5.8 path: `undefined` there.)
+      const catalogToken = ModelCatalogToken as typeof ModelCatalogToken | undefined
+      if (catalogToken !== undefined && app.container.has(catalogToken)) {
+        const catalog = app.make(catalogToken)
+        if (options.register !== false)
+          catalog.register((options.register ?? ProductClass) as never)
+        for (const model of [DocumentClass, CountryClass]) catalog.register(model as never)
+        return
+      }
       // The app's job: name the class products are loaded with (framework 0.5.8, no catalog).
       const models = settings?.['models']
       if (options.register !== false && typeof models === 'object' && models !== null)
@@ -529,5 +556,10 @@ export function runCommand(
     success: (line: string) => lines.push(line),
     info: (line: string) => lines.push(line),
   }
-  return { lines, result: command.run({ args: {}, flags, out }) }
+  // --dry-run is the CLI's global flag: it reaches the command as globals.dryRun.
+  const { 'dry-run': dryRun, ...rest } = flags
+  return {
+    lines,
+    result: command.run({ args: {}, flags: rest, globals: { dryRun: dryRun === true }, out }),
+  }
 }

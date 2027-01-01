@@ -152,7 +152,9 @@ describe('row-level security (PGlite, runtime role)', () => {
       )
       return Number(result.rows[0]?.['n'])
     }
-    expect(await count()).toBe(0)
+    // RLS would show the runtime role no rows without a tenant, so framework 0.8 refuses the
+    // statement instead of answering 0 (framework#188).
+    await expect(count()).rejects.toMatchObject({ code: 'tenant_bypass_blocked_by_rls' })
     expect(await count(TENANT_A)).toBe(1)
     expect(await count(TENANT_B)).toBe(0)
     await expect(

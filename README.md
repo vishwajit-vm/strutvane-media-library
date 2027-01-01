@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | Package | `@strutvane/media-library` |
-| Needs | `@strutvane/framework` `^0.5.0 || ^0.6.0 || ^0.7.0` (peer); `sharp` `^0.35.0` (optional peer, for conversions) |
+| Needs | `@strutvane/framework` `^0.5.0 || ^0.6.0 || ^0.7.0 || ^0.8.0` (peer); `sharp` `^0.35.0` (optional peer, for conversions) |
 | License | MIT © Vishwajit Mall |
 
 ## What you get
@@ -128,7 +128,7 @@ Mounted in the `api` group (CSRF on unsafe methods, rate limiting). Problems are
 - Use a private disk. Media is reachable only through a policy check or a signed link.
 - With tenancy on, the media table must have the tenant column: the app refuses to boot otherwise (install with teams on, or add `t.tenant()` in a migration).
 - In a single-file collection the newest upload wins, whatever order concurrent uploads finish in.
-- ISO media files (MP4, MOV, and HEIC/AVIF photos, which the framework reports as `video/mp4`) are accepted only by an exact `'video/mp4'` rule while stripping is on, never by `video/*` or `*/*`; they are stored as uploaded.
+- ISO media files the stripper can't clean (MP4 and MOV videos, HEIC photos) are accepted only by a rule naming their exact type while stripping is on (`'video/mp4'`, `'video/quicktime'`, `'image/heic'`), never by `video/*`, `image/*` or `*/*`; they are stored as uploaded. Framework 0.6+ names HEIC photos `image/heic` by their brand (0.5.8 reported them as `video/mp4`).
 - Each process converts one item at a time (two 40 MP decodes never share its memory), and the package turns sharp's cache off with `sharp.cache(false)`. That setting is process-wide: it applies to any other sharp use in the app too.
 - `media:clean --files` assumes the media disk's `media/` folder belongs to this package; don't write your own files there.
 

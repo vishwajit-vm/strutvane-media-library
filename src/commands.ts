@@ -33,9 +33,12 @@ export function cleanCommand(options: CleanCommandOptions): AnyCommand {
       'Remove unfinished uploads, finish deletions and remove media whose record is gone',
     details:
       'Safe to run on a schedule and on two workers at once. With tenancy on, name the tenant with --tenant (the framework has no tenant directory yet): run it once per tenant.',
+    // --dry-run (count only; change nothing) is the CLI's global flag. Declaring it here too
+    // shadowed the global, and framework 0.6.2+ refuses --dry-run for a command that doesn't say
+    // it supports it (dry_run_unsupported), so `--dry-run` never reached the command.
+    supportsDryRun: true,
     flags: {
       tenant: { type: 'string', description: 'The tenant to clean (required with tenancy)' },
-      'dry-run': { type: 'boolean', description: 'Count only; change nothing' },
       'older-than': {
         type: 'string',
         description: 'Minutes an upload may stay unfinished (default 60)',
@@ -63,7 +66,7 @@ export function cleanCommand(options: CleanCommandOptions): AnyCommand {
       if (raw !== undefined && (typeof raw !== 'string' || !/^[0-9]{1,6}$/.test(raw)))
         throw usage('--older-than must be a whole number of minutes')
       const olderThanMinutes = raw === undefined ? 60 : Number(raw)
-      const dryRun = ctx.flags['dry-run'] === true
+      const dryRun = ctx.globals.dryRun === true
       const files = ctx.flags.files === true
       const work = (): Promise<CleanReport> =>
         options.service().clean({ olderThanMinutes, dryRun, files })

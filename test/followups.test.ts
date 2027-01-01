@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { type Policy, type StorageManager, StorageManagerToken } from '@strutvane/framework'
 import type { StorageDisk } from '@strutvane/framework/contracts'
 import { Model, sql } from '@strutvane/framework/database'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { diskIsPrivate } from '../src/disks.ts'
 import { MediaError } from '../src/errors.ts'
 import { type ImageDriver, loadDriver, OneAtATime, pureDriver } from '../src/image/driver.ts'
@@ -33,6 +33,16 @@ import {
   runCommand,
 } from './helpers/app.ts'
 import { image, PDF } from './helpers/images.ts'
+
+// These amendments are the framework 0.5.8 path (no model catalog: register() / plainRows and the
+// boot refusal). The dev dependency is framework 0.8, whose Application binds ModelCatalogToken,
+// so this file hides the token: the package (src/owners.ts reads it by name) and the test app
+// then see a framework without a catalog. The catalog path has its own test below and in the
+// other files.
+vi.mock('@strutvane/framework', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  ModelCatalogToken: undefined,
+}))
 
 const OWNER = actor('1')
 const AUDITOR = actor('7', ['auditor'])
@@ -94,7 +104,7 @@ const products = (DEFAULT_SETTINGS['models'] as Record<string, unknown>)['produc
 /** Call `before(body)` ahead of every `put` on the app's disks. */
 function spyOnPut(fx: MediaApp, before: (body: unknown) => Promise<void>): void {
   const real: StorageManager = fx.app.make(StorageManagerToken)
-  const wrap = (disk: StorageDisk): StorageDisk =>
+  const wrap = <D extends StorageDisk>(disk: D): D =>
     new Proxy(disk, {
       get(target, prop, receiver) {
         const member: unknown = Reflect.get(target, prop, receiver)
@@ -112,6 +122,10 @@ function spyOnPut(fx: MediaApp, before: (body: unknown) => Promise<void>): void 
     extend: (disk) => real.extend(disk),
     disk: (name) => wrap(real.disk(name)),
     forTenant: (tenant, name) => wrap(real.forTenant(tenant, name)),
+    // Members framework 0.8 added to StorageManager (RFC-0048): the real manager answers them.
+    set: (disk) => real.set(disk),
+    build: (config, name) => real.build(config, name),
+    isPrivate: (name) => real.isPrivate(name),
   }
   fx.app.container.value(StorageManagerToken, spied)
 }
@@ -393,21 +407,30 @@ describe('ISO media files need an exact video/mp4 rule (§5.2, §17 item 4)', ()
           anything: { accept: ['*/*'] },
           videos: { accept: ['video/*'] },
           mp4: { accept: ['video/mp4'] },
+          heic: { accept: ['image/heic'] },
         },
       },
     },
   }
 
-  it('a HEIC photo labelled video/mp4 is refused by */* and video/*, accepted by video/mp4', async () => {
+  // Framework 0.6+ reads the ftyp brand (framework#90): a HEIC photo is image/heic, no longer
+  // video/mp4 as on 0.5.8, so no video rule takes it; only a rule naming image/heic does.
+  it('a HEIC photo is refused by */*, video/* and video/mp4, accepted by an exact image/heic rule', async () => {
     const fx = await mediaApp({ settings })
     const id = await product(fx)
-    const add = (collection: string) =>
+    const add = (collection: string, brand = 'heic') =>
       fx.as(undefined, (s) =>
-        s.add({ table: 'products', id }, collection, { bytes: isoMedia('heic') }),
+        s.add({ table: 'products', id }, collection, { bytes: isoMedia(brand) }),
       )
     expect(await code(add('anything'))).toBe('media_validation_failed:file_type_not_allowed')
     expect(await code(add('videos'))).toBe('media_validation_failed:file_type_not_allowed')
-    expect(await code(add('mp4'))).toBe('ok')
+    expect(await code(add('mp4'))).toBe('media_validation_failed:file_type_not_allowed')
+    expect(await code(add('heic'))).toBe('ok')
+    // A real MP4 still needs the exact video/mp4 rule while stripping is on.
+    expect(await code(add('anything', 'mp42'))).toBe(
+      'media_validation_failed:file_type_not_allowed',
+    )
+    expect(await code(add('mp4', 'mp42'))).toBe('ok')
     expect(isIsoMedia(isoMedia('mp42'))).toBe(true)
     expect(isIsoMedia(PDF)).toBe(false)
   })
