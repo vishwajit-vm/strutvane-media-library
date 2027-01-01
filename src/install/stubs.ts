@@ -24,9 +24,14 @@ export const CONFIG_SOURCE: string = `// Media library (@strutvane/media-library
 // is detected from its bytes and must match accept ('image/*' never matches SVG: name
 // 'image/svg+xml' to allow it; SVG is then always served as a download).
 // Who may see and change a record's media: the record's own policy (view, update).
-// Records are loaded with the app's own model class: register it in a provider's boot()
-// (media().register(Product)), or set plainRows: true on a table whose model has no global
-// scopes or accessors its policy relies on. With neither, the app refuses to boot.
+// Records are loaded with the app's own model class. On framework 0.6 and later the model catalog
+// finds it. On framework 0.5, register each listed table's class in the boot() of
+// app/providers/app.provider.ts, or the app refuses to boot:
+//   import { media } from '@strutvane/media-library'
+//   import Product from '../models/product.model.ts'
+//   override boot(_app: Application): void { media().register(Product) }
+// (or set plainRows: true on a table whose model has no global scopes or accessors its policy
+// relies on).
 // Conversions need sharp: npm install sharp (without it, originals are served and conversions are
 // recorded as skipped).
 import { defineConfig } from '@strutvane/framework'

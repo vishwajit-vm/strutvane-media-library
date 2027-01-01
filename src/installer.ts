@@ -5,6 +5,7 @@
  * @module
  */
 import type { DevkitInstallContext, DevkitInstaller } from '@strutvane/framework/devkit'
+import { registrationStep } from './install/registration.ts'
 import {
   CONFIG_PATH,
   CONFIG_SOURCE,
@@ -54,6 +55,7 @@ export const installer: DevkitInstaller = {
     ctx.log.info(
       'List the tables that take media under models in config/media.ts; their own policies decide who sees and changes the media.',
     )
+    ctx.log.info(`For each table you list: ${registrationStep('Product')}`)
     ctx.log.info(
       'For thumbnails and responsive images run `npm install sharp` (without it, originals are served).',
     )

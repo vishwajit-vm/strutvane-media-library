@@ -83,6 +83,18 @@ describe('installer', () => {
     expect(installerDefault).toBe(installer)
   })
 
+  it('says how a listed table gets its model class, in the output and in config/media.ts (#15)', async () => {
+    const root = skeleton()
+    const result = await runInstaller(installer, { projectRoot: root })
+    const said = result.messages.map((message) => message.message).join('\n')
+    for (const text of [said, read(root, CONFIG_PATH)]) {
+      expect(text).toContain('app/providers/app.provider.ts')
+      expect(text).toContain("import { media } from '@strutvane/media-library'")
+      expect(text).toMatch(/media\(\)\.register\(\w+\)/)
+      expect(text).toContain('framework 0.6')
+    }
+  })
+
   it('detects tenancy from config/tenancy.ts, ignoring comments; an answer wins', async () => {
     const on = skeleton(true)
     await runInstaller(installer, { projectRoot: on })

@@ -29,6 +29,7 @@ import {
 import type { Logger } from '@strutvane/framework/contracts'
 import type { Token } from '@strutvane/framework/core'
 import { MediaError } from './errors.ts'
+import { registrationStep } from './install/registration.ts'
 import { type ModelClassLike, type RowModel, rowModel } from './orm.ts'
 import type { MediaModelSettings, MediaSettings } from './settings.ts'
 
@@ -162,8 +163,9 @@ export class Owners {
     for (const owner of Object.values(this.#deps.settings.models))
       if (!this.#registered.has(owner.table) && !owner.plainRows)
         throw new MediaError('media_invalid_config', {
-          message: `config/media.ts: ${owner.table} has no model class to load its records with.`,
-          hint: `Call media().register(${owner.model}) in a provider's boot(), or set models.${owner.table}.plainRows: true if ${owner.model} has no global scopes or accessors its policy relies on.`,
+          // The dev server prints only the message, so the fix is in it (media-library#15).
+          message: `config/media.ts: ${owner.table} has no model class to load its records with. ${registrationStep(owner.model)} Or set models.${owner.table}.plainRows: true if ${owner.model} has no global scopes or accessors its policy relies on.`,
+          hint: `Register ${owner.model} with media().register(${owner.model}) before the media provider boots, or set models.${owner.table}.plainRows: true.`,
         })
   }
 
